@@ -1,0 +1,183 @@
+# Python instrumentation
+
+LogHub instruments Python apps with OpenTelemetry auto-instrumentation in two steps:
+
+1. **Build time:** the CI template runs `loghub install python` after the app's Python
+   dependencies are installed. This installs pinned OpenTelemetry packages into the app's
+   Python environment.
+2. **Run time:** the container starts as `loghub run python -- <original command>`, for
+   example `loghub run python -- gunicorn -w 4 -b 0.0.0.0:8000 app:app`. LogHub maps the
+   `LOGHUB_*` variables to `OTEL_*` variables and then replaces itself with
+   `opentelemetry-instrument <original command>`.
+
+Startup makes no network calls and installs nothing, so a built image starts offline.
+
+## `loghub install python`
+
+### Interpreter
+
+LogHub uses the first of these that it finds:
+
+1. the interpreter passed by the CLI (`InstallOptions.Python`)
+2. `$LOGHUB_PYTHON`, for example `/app/.venv/bin/python`
+3. `python3` on `PATH`
+4. `python` on `PATH`
+
+It needs Python 3.10 or newer (the `Requires-Python` of the pinned release) and a working
+`pip`. Packages go into whatever environment that interpreter uses: a venv or the system
+site-packages. On a Debian system Python that is "externally managed" (PEP 668), pip
+refuses to install. Use a venv, or the official `python:*` images.
+
+### Pinned versions
+
+The OpenTelemetry release we tested, pinned exactly:
+
+| Package | Version |
+|---|---|
+| opentelemetry-api | 1.46.1 |
+| opentelemetry-sdk | 1.46.1 |
+| opentelemetry-exporter-otlp-proto-http | 1.46.1 |
+| opentelemetry-distro | 0.67b1 |
+| opentelemetry-instrumentation | 0.67b1 |
+| approved `opentelemetry-instrumentation-*` | 0.67b1 |
+
+### Approved instrumentors
+
+`opentelemetry-bootstrap` lists an instrumentor for each supported library it finds in the
+environment. LogHub installs only the candidates on this list. Every other candidate is
+reported as skipped. The whole list was installed together with the core pins on
+`python:3.12-slim`, and `pip check` reported no problems.
+
+- Web frameworks and servers: `flask`, `django`, `fastapi`, `starlette`, `asgi`, `wsgi`
+- HTTP clients: `requests`, `urllib`, `urllib3`, `httpx`, `aiohttp-client`
+- Databases and caches: `sqlalchemy`, `psycopg2`, `psycopg`, `pymysql`, `pymongo`, `redis`
+- Other: `botocore`, `celery`, `grpc`, `logging`
+
+Each name stands for `opentelemetry-instrumentation-<name>`.
+
+### What it runs
+
+The commands run in this order. `<py>` is the interpreter chosen above. Each `-c` snippet
+starts with a `# loghub:<name>` tag line.
+
+1. `<py> -c '# loghub:inspect …'` prints JSON with the version, `sys.executable`,
+   `sys.prefix`, whether it is a venv, and the scripts dir.
+2. `<py> -m pip --version`
+3. `<py> -m pip install --no-input --disable-pip-version-check <core pins>`
+4. `<py> -c '# loghub:bootstrap …'` runs `opentelemetry-bootstrap -a requirements` in-process.
+5. `<py> -m pip install --no-input --disable-pip-version-check <approved candidates>`.
+   This step is skipped when no candidate is approved.
+6. `<py> -m pip check`. Any conflict fails the install, and the conflicting packages are
+   printed.
+7. `<py> -c '# loghub:verify …'` checks that `<scripts dir>/opentelemetry-instrument`
+   exists and is executable.
+
+At the end it prints a report: the interpreter, its version, venv or system, the selected
+packages, and the skipped packages. If the `opentelemetry-instrument` found on `PATH` is not
+the one it just installed, it also prints a warning. For example, a venv whose `bin` dir is
+not on `PATH`. In that case, add the venv's `bin` to `PATH` in the runtime image.
+
+## `loghub run python -- <command> [args...]`
+
+### Environment mapping
+
+Required: `LOGHUB_SERVICE_NAME`, `LOGHUB_ENVIRONMENT` and `LOGHUB_OTLP_ENDPOINT`. Each must
+be set and not empty. If any are missing, one error names all of them. The endpoint must be
+an `http://` or `https://` URL with a host. The Docker labels `loghub.service` and
+`loghub.environment` carry the same values.
+
+| Variable | Value | When |
+|---|---|---|
+| `OTEL_SERVICE_NAME` | `$LOGHUB_SERVICE_NAME` | always (overrides) |
+| `OTEL_RESOURCE_ATTRIBUTES` | your attributes + `deployment.environment=$LOGHUB_ENVIRONMENT,deployment.environment.name=$LOGHUB_ENVIRONMENT` | always (merged) |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | `$LOGHUB_OTLP_ENDPOINT` | always (overrides) |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` | always (overrides) |
+| `OTEL_TRACES_EXPORTER` | `otlp` | only if unset |
+| `OTEL_METRICS_EXPORTER` | `otlp` | only if unset |
+| `OTEL_LOGS_EXPORTER` | `none` | always (overrides) |
+
+- **Resource attributes:** LogHub keeps your other `OTEL_RESOURCE_ATTRIBUTES` entries. If a
+  `deployment.environment`, `deployment.environment.name` or `service.name` entry
+  disagrees, LogHub's value wins and a warning goes to stderr. A `service.name` entry is
+  dropped, because `OTEL_SERVICE_NAME` sets it. The environment value is percent-encoded.
+- **Other overrides:** when LogHub replaces a different value you set, it also prints a
+  warning.
+- **Logs:** OpenTelemetry logs export is off on purpose. App logs go stdout → Docker →
+  Alloy → Loki.
+- **Unchanged variables:** signal-specific settings such as
+  `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` are passed through as-is. If you set one, it takes
+  precedence in the SDK.
+
+### OTLP endpoint
+
+Traces and metrics go over OTLP **http/protobuf** to the Alloy receiver on the host, at
+port **4318**. The SDK appends `/v1/traces` and `/v1/metrics`, so give the base URL only.
+The URL must be reachable from inside the container:
+
+- `http://172.17.0.1:4318`: the default Docker bridge gateway. Alloy must listen on that
+  address, not only on 127.0.0.1.
+- `http://host.docker.internal:4318`: start the container with
+  `--add-host=host.docker.internal:host-gateway`.
+
+### Reusing an existing OpenTelemetry launcher
+
+`opentelemetry-instrument` adds its `auto_instrumentation` dir to `PYTHONPATH`. If both
+LogHub and your command wrapped the app, it would be instrumented twice. LogHub only maps
+the environment and does **not** add a second wrapper when either of these is true:
+
+- the command already starts with `opentelemetry-instrument`, for example
+  `loghub run python -- opentelemetry-instrument gunicorn app:app`
+- `PYTHONPATH` already contains `opentelemetry/instrumentation/auto_instrumentation`
+
+So an image that already used `opentelemetry-instrument` keeps working: put
+`loghub run python --` in front of its command.
+
+### `LOGHUB_DISABLED=true`
+
+This is the escape hatch. LogHub execs the command unchanged: no variable checks, no env
+mapping, no wrapper. Use it to rule out instrumentation as a cause of problems, or to run an
+image whose build did not run `loghub install python`.
+
+### Signals and exit status
+
+`loghub run python` calls `exec`, which replaces its own process with the wrapper. The
+wrapper in turn replaces itself with the app. The app therefore keeps the PID that Docker
+started (PID 1 in the container), gets `SIGTERM` from `docker stop` directly, and its exit
+status is the container's exit status.
+
+If LogHub cannot start the command, it exits with the usual shell codes:
+
+- 127: command not found
+- 126: found but not executable
+- 1: configuration errors (missing or invalid variables, or `opentelemetry-instrument` not
+  installed)
+
+### gunicorn and other pre-fork servers
+
+The SDK starts in the gunicorn master, and workers are forked from it afterwards. In
+SDK 1.46.1 the following run after a fork, through `os.register_at_fork`:
+
+- the batch span and log processors restart their export thread in the child
+- `PeriodicExportingMetricReader` restarts its export thread in the child
+- the tracer and meter providers reset their locks and refresh process-dependent resource
+  attributes
+
+Verified with gunicorn 27.0.1, 2 sync workers, Flask and requests, offline:
+
+- spans were exported from the workers, with one server span per request and the client
+  span linked
+- each worker reported a different `service.instance.id`
+
+Still to verify in staging:
+
+- **Metrics from several workers.** We have not watched them reach Mimir/Prometheus. Each
+  worker should be its own series (distinct `service.instance.id`). Confirm counters do not
+  collide or reset.
+- **Shutdown when Alloy is unreachable.** The final metrics export retries until the OTLP
+  timeout runs out. In the offline test, gunicorn took about 8 s from `SIGTERM` to exit,
+  against near-instant with metrics off. That is close to Docker's default 10 s stop grace
+  period. Consider `docker stop -t 30` (`stop_grace_period`), or lower
+  `OTEL_EXPORTER_OTLP_METRICS_TIMEOUT`. This SDK reads it in **seconds**, with a default of
+  10, even though the OTel spec says milliseconds.
+- **gunicorn `--preload`.** This loads the app in the master before forking. It is not
+  tested yet.
