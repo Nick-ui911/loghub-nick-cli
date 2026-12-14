@@ -21,7 +21,6 @@ const (
 type InstallOptions struct {
 	Runner hostexec.Runner
 	Python string    // interpreter; empty means $LOGHUB_PYTHON, then python3, then python on PATH
-	DryRun bool      // report the selection, install nothing
 	Out    io.Writer // progress and the selection report
 }
 
@@ -44,14 +43,26 @@ func Install(ctx context.Context, opts InstallOptions) (*InstallResult, error) {
 
 // RunOptions holds the process hooks Run uses; tests replace them.
 type RunOptions struct {
-	Environ  []string                                       // usually os.Environ()
-	LookPath func(string) (string, error)                   // usually exec.LookPath
+	Environ  []string                                      // usually os.Environ()
+	LookPath func(string) (string, error)                  // usually exec.LookPath
 	Exec     func(argv0 string, argv, envv []string) error // usually syscall.Exec
 	Stderr   io.Writer
 }
 
+// ExecError is a failure to resolve or start the application command.
+// Code is the conventional shell status: 127 not found, 126 not executable.
+type ExecError struct {
+	Code int
+	Err  error
+}
+
+func (e *ExecError) Error() string { return e.Err.Error() }
+func (e *ExecError) Unwrap() error { return e.Err }
+
 // Run maps LOGHUB_* to OTEL_* and replaces the current process with argv,
-// wrapped by opentelemetry-instrument. It returns only on failure.
+// wrapped by opentelemetry-instrument. It returns only on failure: an
+// *ExecError when the command cannot be resolved or started, otherwise a
+// configuration error.
 func Run(argv []string, opts RunOptions) error { return errors.New("python.Run: not implemented") }
 
 // MapEnv returns environ with the OpenTelemetry settings derived from LOGHUB_* applied.
