@@ -4,8 +4,13 @@ package python
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"os"
+	"strconv"
+	"strings"
 
 	"example.com/loghub-cli/internal/hostexec"
 )
@@ -15,6 +20,74 @@ const (
 	EnvServiceName  = "LOGHUB_SERVICE_NAME"
 	EnvEnvironment  = "LOGHUB_ENVIRONMENT"
 	EnvOTLPEndpoint = "LOGHUB_OTLP_ENDPOINT"
+)
+
+// Tested OpenTelemetry release: core (api/sdk/exporter) and the matching contrib release.
+const (
+	CoreVersion    = "1.46.1"
+	ContribVersion = "0.67b1"
+	minPython      = "3.10" // Requires-Python of the pinned release
+)
+
+// corePackages are always installed, in this order.
+var corePackages = []Package{
+	{"opentelemetry-api", CoreVersion},
+	{"opentelemetry-sdk", CoreVersion},
+	{"opentelemetry-exporter-otlp-proto-http", CoreVersion},
+	{"opentelemetry-distro", ContribVersion},
+	{"opentelemetry-instrumentation", ContribVersion},
+}
+
+// approved lists the instrumentors LogHub installs when bootstrap detects their
+// library, all at ContribVersion. Each was install-tested together with the core
+// pins on python:3.12-slim (pip check clean).
+var approved = map[string]bool{
+	// web frameworks / servers
+	"opentelemetry-instrumentation-flask":     true,
+	"opentelemetry-instrumentation-django":    true,
+	"opentelemetry-instrumentation-fastapi":   true,
+	"opentelemetry-instrumentation-starlette": true,
+	"opentelemetry-instrumentation-asgi":      true,
+	"opentelemetry-instrumentation-wsgi":      true,
+	// HTTP clients
+	"opentelemetry-instrumentation-requests":       true,
+	"opentelemetry-instrumentation-urllib":         true,
+	"opentelemetry-instrumentation-urllib3":        true,
+	"opentelemetry-instrumentation-httpx":          true,
+	"opentelemetry-instrumentation-aiohttp-client": true,
+	// databases / caches
+	"opentelemetry-instrumentation-sqlalchemy": true,
+	"opentelemetry-instrumentation-psycopg2":   true,
+	"opentelemetry-instrumentation-psycopg":    true,
+	"opentelemetry-instrumentation-pymysql":    true,
+	"opentelemetry-instrumentation-pymongo":    true,
+	"opentelemetry-instrumentation-redis":      true,
+	// other
+	"opentelemetry-instrumentation-botocore": true,
+	"opentelemetry-instrumentation-celery":   true,
+	"opentelemetry-instrumentation-grpc":     true,
+	"opentelemetry-instrumentation-logging":  true,
+}
+
+// Python snippets run with `<python> -c`. The first line tags each one so test
+// fakes can tell them apart.
+const (
+	inspectScript = `# loghub:inspect
+import json, sys, sysconfig
+print(json.dumps({"version": "%d.%d.%d" % tuple(sys.version_info[:3]), "executable": sys.executable,
+  "prefix": sys.prefix, "venv": sys.prefix != getattr(sys, "base_prefix", sys.prefix),
+  "scripts": sysconfig.get_path("scripts")}))`
+	bootstrapScript = `# loghub:bootstrap
+import sys
+from opentelemetry.instrumentation.bootstrap import run
+sys.argv = ["opentelemetry-bootstrap", "-a", "requirements"]
+run()`
+	verifyScript = `# loghub:verify
+import os, sys, sysconfig
+p = os.path.join(sysconfig.get_path("scripts"), "opentelemetry-instrument")
+if not os.access(p, os.X_OK):
+    sys.exit("opentelemetry-instrument not found at " + p)
+print(p)`
 )
 
 // InstallOptions configures Install.
@@ -27,6 +100,8 @@ type InstallOptions struct {
 // Package is a pinned distribution.
 type Package struct{ Name, Version string }
 
+func (p Package) String() string { return p.Name + "==" + p.Version }
+
 // InstallResult reports what Install selected.
 type InstallResult struct {
 	Python        string    // interpreter used
@@ -35,35 +110,175 @@ type InstallResult struct {
 	Skipped       []string  // bootstrap candidates that are not approved, with reason
 }
 
+type pyInfo struct {
+	Version, Executable, Prefix, Scripts string
+	Venv                                 bool
+}
+
 // Install inspects the environment, selects approved instrumentors from the
 // OpenTelemetry bootstrap candidates and installs tested versions.
 func Install(ctx context.Context, opts InstallOptions) (*InstallResult, error) {
-	return nil, errors.New("python.Install: not implemented")
+	r, out := opts.Runner, opts.Out
+	if r == nil {
+		r = hostexec.OS{}
+	}
+	if out == nil {
+		out = io.Discard
+	}
+	py, err := findPython(r, opts.Python)
+	if err != nil {
+		return nil, err
+	}
+
+	raw, err := r.Run(ctx, py, "-c", inspectScript)
+	if err != nil {
+		return nil, fmt.Errorf("inspect Python interpreter %s: %w", py, err)
+	}
+	var info pyInfo
+	if err := json.Unmarshal(raw, &info); err != nil {
+		return nil, fmt.Errorf("inspect Python interpreter %s: unexpected output %q: %w", py, raw, err)
+	}
+	if !atLeast(info.Version, minPython) {
+		return nil, fmt.Errorf("Python %s (%s) is too old: OpenTelemetry %s requires Python >= %s", info.Version, py, CoreVersion, minPython)
+	}
+	if _, err := r.Run(ctx, py, "-m", "pip", "--version"); err != nil {
+		return nil, fmt.Errorf("pip is not available for %s (%s -m pip --version: %v): install pip in the image before `loghub install python`", py, py, err)
+	}
+	envKind := "system"
+	if info.Venv {
+		envKind = "venv"
+	}
+	fmt.Fprintf(out, "Python %s at %s (%s, prefix %s)\n", info.Version, info.Executable, envKind, info.Prefix)
+
+	fmt.Fprintf(out, "Installing OpenTelemetry %s / %s core packages...\n", CoreVersion, ContribVersion)
+	if err := pipInstall(ctx, r, py, corePackages); err != nil {
+		return nil, err
+	}
+
+	raw, err = r.Run(ctx, py, "-c", bootstrapScript)
+	if err != nil {
+		return nil, fmt.Errorf("list instrumentation candidates (opentelemetry-bootstrap): %w", err)
+	}
+	instr, skipped := selectInstrumentors(string(raw))
+	if len(instr) > 0 {
+		fmt.Fprintf(out, "Installing %d instrumentation packages...\n", len(instr))
+		if err := pipInstall(ctx, r, py, instr); err != nil {
+			return nil, err
+		}
+	}
+
+	if raw, err := r.Run(ctx, py, "-m", "pip", "check"); err != nil {
+		detail := strings.TrimSpace(string(raw))
+		if detail == "" {
+			detail = err.Error()
+		}
+		return nil, fmt.Errorf("installed packages are incompatible (pip check):\n%s", detail)
+	}
+	raw, err = r.Run(ctx, py, "-c", verifyScript)
+	if err != nil {
+		return nil, fmt.Errorf("opentelemetry-instrument is missing after install: %w", err)
+	}
+	wrapper := strings.TrimSpace(string(raw))
+
+	res := &InstallResult{
+		Python:        info.Executable,
+		PythonVersion: info.Version,
+		Selected:      append(append([]Package(nil), corePackages...), instr...),
+		Skipped:       skipped,
+	}
+	writeReport(out, res, envKind, wrapper)
+	// Run finds the wrapper on PATH, so a venv whose bin dir is not on PATH would fail at startup.
+	if p, err := r.LookPath("opentelemetry-instrument"); err != nil || p != wrapper {
+		fmt.Fprintf(out, "warning: %s is not the opentelemetry-instrument found on PATH (%s); put %s first on PATH in the runtime image\n", wrapper, p, info.Scripts)
+	}
+	return res, nil
 }
 
-// RunOptions holds the process hooks Run uses; tests replace them.
-type RunOptions struct {
-	Environ  []string                                      // usually os.Environ()
-	LookPath func(string) (string, error)                  // usually exec.LookPath
-	Exec     func(argv0 string, argv, envv []string) error // usually syscall.Exec
-	Stderr   io.Writer
+func findPython(r hostexec.Runner, py string) (string, error) {
+	if py == "" {
+		py = os.Getenv("LOGHUB_PYTHON")
+	}
+	if py != "" {
+		if _, err := r.LookPath(py); err != nil {
+			return "", fmt.Errorf("Python interpreter %q not found: %w", py, err)
+		}
+		return py, nil
+	}
+	for _, name := range []string{"python3", "python"} {
+		if _, err := r.LookPath(name); err == nil {
+			return name, nil
+		}
+	}
+	return "", errors.New("no Python interpreter found (tried python3 and python on PATH); set LOGHUB_PYTHON to the application's interpreter")
 }
 
-// ExecError is a failure to resolve or start the application command.
-// Code is the conventional shell status: 127 not found, 126 not executable.
-type ExecError struct {
-	Code int
-	Err  error
+func pipInstall(ctx context.Context, r hostexec.Runner, py string, pkgs []Package) error {
+	args := []string{"-m", "pip", "install", "--no-input", "--disable-pip-version-check"}
+	for _, p := range pkgs {
+		args = append(args, p.String())
+	}
+	if _, err := r.Run(ctx, py, args...); err != nil {
+		return fmt.Errorf("pip install failed: %w", err)
+	}
+	return nil
 }
 
-func (e *ExecError) Error() string { return e.Err.Error() }
-func (e *ExecError) Unwrap() error { return e.Err }
+// selectInstrumentors parses `opentelemetry-bootstrap -a requirements` output
+// and keeps the approved candidates, in output order.
+func selectInstrumentors(reqs string) (selected []Package, skipped []string) {
+	seen := map[string]bool{}
+	for _, line := range strings.Split(reqs, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		name := line
+		if i := strings.IndexAny(line, "=<>!~;[ "); i >= 0 {
+			name = line[:i]
+		}
+		name = strings.ToLower(strings.ReplaceAll(name, "_", "-"))
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		if approved[name] {
+			selected = append(selected, Package{name, ContribVersion})
+		} else {
+			skipped = append(skipped, name+": not on the LogHub approved list")
+		}
+	}
+	return selected, skipped
+}
 
-// Run maps LOGHUB_* to OTEL_* and replaces the current process with argv,
-// wrapped by opentelemetry-instrument. It returns only on failure: an
-// *ExecError when the command cannot be resolved or started, otherwise a
-// configuration error.
-func Run(argv []string, opts RunOptions) error { return errors.New("python.Run: not implemented") }
+func writeReport(w io.Writer, res *InstallResult, envKind, wrapper string) {
+	fmt.Fprintf(w, "\nLogHub Python instrumentation installed\n")
+	fmt.Fprintf(w, "  interpreter: %s (Python %s, %s)\n", res.Python, res.PythonVersion, envKind)
+	fmt.Fprintf(w, "  launcher:    %s\n", wrapper)
+	fmt.Fprintf(w, "  selected:\n")
+	for _, p := range res.Selected {
+		fmt.Fprintf(w, "    %s\n", p)
+	}
+	if len(res.Skipped) > 0 {
+		fmt.Fprintf(w, "  skipped:\n")
+		for _, s := range res.Skipped {
+			fmt.Fprintf(w, "    %s\n", s)
+		}
+	}
+}
 
-// MapEnv returns environ with the OpenTelemetry settings derived from LOGHUB_* applied.
-func MapEnv(environ []string) ([]string, error) { return nil, errors.New("not implemented") }
+// atLeast reports whether version "X.Y[.Z]" is >= want "X.Y".
+func atLeast(version, want string) bool {
+	vMaj, vMin := majorMinor(version)
+	wMaj, wMin := majorMinor(want)
+	return vMaj > wMaj || (vMaj == wMaj && vMin >= wMin)
+}
+
+func majorMinor(s string) (int, int) {
+	parts := strings.SplitN(s, ".", 3)
+	maj, _ := strconv.Atoi(parts[0])
+	minor := 0
+	if len(parts) > 1 {
+		minor, _ = strconv.Atoi(parts[1])
+	}
+	return maj, minor
+}
