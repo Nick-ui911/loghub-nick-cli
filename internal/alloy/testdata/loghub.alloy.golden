@@ -1,0 +1,115 @@
+// Managed by loghub. Do not edit: `sudo loghub install` overwrites this file.
+// Every component label starts with "loghub" so it cannot collide with other
+// pipelines Alloy loads from the same directory.
+
+// ---- Write destinations ----------------------------------------------------
+
+loki.write "loghub" {
+	endpoint {
+		url = "https://loki.staging.test/loki/api/v1/push"
+	}
+}
+
+prometheus.remote_write "loghub" {
+	endpoint {
+		url = "https://prometheus.staging.test/api/v1/write"
+	}
+}
+
+otelcol.exporter.otlphttp "loghub" {
+	client {
+		endpoint = "https://tempo.staging.test:4318"
+	}
+}
+
+pyroscope.write "loghub" {
+	endpoint {
+		url = "https://pyroscope.staging.test"
+	}
+}
+
+// ---- Docker containers (logs and CPU profiles) -------------------------------
+
+discovery.docker "loghub" {
+	host = "unix:///var/run/docker.sock"
+}
+
+// Container labels loghub.service / loghub.environment become service_name /
+// environment; the container name (without its leading "/") becomes container.
+discovery.relabel "loghub_containers" {
+	targets = discovery.docker.loghub.targets
+
+	rule {
+		source_labels = ["__meta_docker_container_label_loghub_service"]
+		target_label  = "service_name"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_label_loghub_environment"]
+		target_label  = "environment"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_name"]
+		regex         = "/(.*)"
+		target_label  = "container"
+	}
+
+	// pyroscope.ebpf matches processes to targets by container id.
+	rule {
+		source_labels = ["__meta_docker_container_id"]
+		target_label  = "__container_id__"
+	}
+}
+
+// ---- Logs: container stdout/stderr -> Loki -----------------------------------
+
+loki.source.docker "loghub" {
+	host          = "unix:///var/run/docker.sock"
+	targets       = discovery.docker.loghub.targets
+	relabel_rules = discovery.relabel.loghub_containers.rules
+	forward_to    = [loki.write.loghub.receiver]
+}
+
+// ---- Metrics: host metrics and app OTLP metrics -> Prometheus ---------------
+
+prometheus.exporter.unix "loghub" { }
+
+prometheus.scrape "loghub_host" {
+	targets    = prometheus.exporter.unix.loghub.targets
+	forward_to = [prometheus.remote_write.loghub.receiver]
+}
+
+otelcol.exporter.prometheus "loghub" {
+	forward_to = [prometheus.remote_write.loghub.receiver]
+}
+
+// ---- Traces: app OTLP -> Tempo (OTLP logs are not exported: apps log to stdout)
+
+otelcol.receiver.otlp "loghub" {
+	grpc {
+		endpoint = "0.0.0.0:4317"
+	}
+
+	http {
+		endpoint = "0.0.0.0:4318"
+	}
+
+	output {
+		metrics = [otelcol.exporter.prometheus.loghub.input]
+		traces  = [otelcol.processor.batch.loghub.input]
+	}
+}
+
+otelcol.processor.batch "loghub" {
+	output {
+		traces = [otelcol.exporter.otlphttp.loghub.input]
+	}
+}
+
+// ---- CPU profiles: eBPF -> Pyroscope (needs root, see the systemd drop-in) ---
+
+pyroscope.ebpf "loghub" {
+	targets    = discovery.relabel.loghub_containers.output
+	forward_to = [pyroscope.write.loghub.receiver]
+}
