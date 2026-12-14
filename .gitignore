@@ -1,0 +1,6 @@
+/dist/
+/.cache/
+coverage.out
+*.test
+/loghub
+.claude/worktrees/
