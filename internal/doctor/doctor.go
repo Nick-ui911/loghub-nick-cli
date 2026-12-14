@@ -1,2 +1,204 @@
 // Package doctor runs local diagnostics. Owned by the CLI workstream.
 package doctor
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"example.com/loghub-cli/internal/hostexec"
+	"example.com/loghub-cli/internal/python"
+)
+
+// Status is a check outcome. Only Fail makes the doctor command fail.
+type Status string
+
+const (
+	OK   Status = "OK"
+	Warn Status = "WARN"
+	Fail Status = "FAIL"
+	Skip Status = "SKIP"
+)
+
+// Result is one check line.
+type Result struct {
+	Name   string
+	Status Status
+	Detail string
+}
+
+// Options holds every host interaction the checks use.
+type Options struct {
+	Runner            hostexec.Runner
+	Root              string // filesystem prefix for host paths; "/" on a real host
+	Environ           []string
+	Dial              func(ctx context.Context, network, addr string) (net.Conn, error)
+	FindManagedConfig func(root string) (string, error) // usually alloy.FindManagedConfig
+}
+
+const timeout = 3 * time.Second
+
+// LocalOTLP is the Alloy OTLP/HTTP receiver apps send to.
+const LocalOTLP = "127.0.0.1:4318"
+
+// Host checks the Alloy installation on this host.
+func Host(ctx context.Context, o Options) []Result {
+	var rs []Result
+
+	if out, err := o.run(ctx, "alloy", "--version"); err != nil {
+		rs = append(rs, Result{"alloy binary", Fail, err.Error()})
+	} else {
+		rs = append(rs, Result{"alloy binary", OK, firstLine(out)})
+	}
+
+	// is-active prints the state on stdout even when it exits non-zero.
+	out, err := o.run(ctx, "systemctl", "is-active", "alloy")
+	switch state := firstLine(out); {
+	case err == nil && state == "active":
+		rs = append(rs, Result{"alloy service", OK, "active"})
+	case state != "":
+		rs = append(rs, Result{"alloy service", Fail, "alloy.service is " + state})
+	default:
+		rs = append(rs, Result{"alloy service", Fail, err.Error()})
+	}
+
+	if p, err := o.FindManagedConfig(o.Root); err != nil {
+		rs = append(rs, Result{"managed config", Fail, err.Error()})
+	} else if _, err := os.Stat(filepath.Join(o.Root, p)); err != nil {
+		rs = append(rs, Result{"managed config", Fail, p + " not found; run 'loghub install'"})
+	} else {
+		rs = append(rs, Result{"managed config", OK, p})
+	}
+
+	if err := o.dial(ctx, LocalOTLP); err != nil {
+		rs = append(rs, Result{"otlp receiver", Fail, err.Error()})
+	} else {
+		rs = append(rs, Result{"otlp receiver", OK, LocalOTLP + " reachable"})
+	}
+
+	const sock = "/var/run/docker.sock"
+	if _, err := os.Stat(filepath.Join(o.Root, sock)); err != nil {
+		rs = append(rs, Result{"docker socket", Warn, sock + " not found; container logs and profiles need Docker"})
+	} else {
+		rs = append(rs, Result{"docker socket", OK, sock})
+	}
+	return rs
+}
+
+// Python checks an application container's instrumentation setup.
+func Python(ctx context.Context, o Options) []Result {
+	var rs []Result
+	for _, k := range []string{python.EnvServiceName, python.EnvEnvironment, python.EnvOTLPEndpoint} {
+		if v := o.getenv(k); v == "" {
+			rs = append(rs, Result{k, Fail, "not set"})
+		} else {
+			rs = append(rs, Result{k, OK, v})
+		}
+	}
+
+	if p, err := o.Runner.LookPath("opentelemetry-instrument"); err != nil {
+		rs = append(rs, Result{"opentelemetry-instrument", Fail, "not on PATH; run 'loghub install python'"})
+	} else {
+		rs = append(rs, Result{"opentelemetry-instrument", OK, p})
+	}
+
+	py := o.getenv("LOGHUB_PYTHON")
+	if py == "" {
+		py = "python3"
+	}
+	if _, err := o.run(ctx, py, "-c", "import opentelemetry.instrumentation"); err != nil {
+		rs = append(rs, Result{"otel packages", Fail, err.Error()})
+	} else {
+		rs = append(rs, Result{"otel packages", OK, py + " imports opentelemetry.instrumentation"})
+	}
+
+	ep := o.getenv(python.EnvOTLPEndpoint)
+	if ep == "" {
+		return append(rs, Result{"collector", Skip, python.EnvOTLPEndpoint + " not set"})
+	}
+	addr, err := endpointAddr(ep)
+	if err == nil {
+		err = o.dial(ctx, addr)
+	}
+	if err != nil {
+		return append(rs, Result{"collector", Fail, err.Error()})
+	}
+	return append(rs, Result{"collector", OK, addr + " reachable"})
+}
+
+// Print writes one line per result and returns how many failed.
+func Print(w io.Writer, rs []Result) (failed int) {
+	for _, r := range rs {
+		fmt.Fprintf(w, "%-4s  %-24s  %s\n", r.Status, r.Name, r.Detail)
+		if r.Status == Fail {
+			failed++
+		}
+	}
+	return failed
+}
+
+// endpointAddr returns host:port for an OTLP/HTTP endpoint URL.
+func endpointAddr(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", err
+	}
+	port := u.Port()
+	switch u.Scheme {
+	case "http":
+		if port == "" {
+			port = "4318"
+		}
+	case "https":
+		if port == "" {
+			port = "443"
+		}
+	default:
+		return "", fmt.Errorf("%s=%q: want an http:// or https:// URL", python.EnvOTLPEndpoint, raw)
+	}
+	if u.Hostname() == "" {
+		return "", fmt.Errorf("%s=%q: missing host", python.EnvOTLPEndpoint, raw)
+	}
+	return net.JoinHostPort(u.Hostname(), port), nil
+}
+
+func (o Options) run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return o.Runner.Run(ctx, name, args...)
+}
+
+func (o Options) dial(ctx context.Context, addr string) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	c, err := o.Dial(ctx, "tcp", addr)
+	if err != nil {
+		return err
+	}
+	return c.Close()
+}
+
+func (o Options) getenv(key string) string {
+	return Getenv(o.Environ, key)
+}
+
+// Getenv looks key up in environ; the last entry wins, as with exec.
+func Getenv(environ []string, key string) (v string) {
+	for _, kv := range environ {
+		if k, val, ok := strings.Cut(kv, "="); ok && k == key {
+			v = val
+		}
+	}
+	return v
+}
+
+func firstLine(b []byte) string {
+	s, _, _ := strings.Cut(strings.TrimSpace(string(b)), "\n")
+	return s
+}

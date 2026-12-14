@@ -2,30 +2,101 @@
 package cli
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
+	"os/exec"
 	"runtime"
 
 	"github.com/spf13/cobra"
+
+	"example.com/loghub-cli/internal/alloy"
+	"example.com/loghub-cli/internal/doctor"
+	"example.com/loghub-cli/internal/hostexec"
+	"example.com/loghub-cli/internal/python"
 )
+
+// Deps are the side effects the commands use; tests replace them.
+type Deps struct {
+	Stdout, Stderr    io.Writer
+	Environ           []string
+	Euid              int
+	Runner            hostexec.Runner
+	Dial              func(ctx context.Context, network, addr string) (net.Conn, error)
+	FindManagedConfig func(root string) (string, error)
+	InstallAlloy      func(context.Context, alloy.Options) (*alloy.Result, error)
+	InstallPython     func(context.Context, python.InstallOptions) (*python.InstallResult, error)
+	RunPython         func([]string, python.RunOptions) error
+	LookPath          func(string) (string, error)
+	Exec              func(argv0 string, argv, envv []string) error
+}
 
 // Execute runs the CLI and returns the process exit code.
 func Execute(version string) int {
-	if err := NewRootCmd(version).Execute(); err != nil {
-		fmt.Fprintln(os.Stderr, "Error:", err)
-		return 1
+	return Run(version, os.Args[1:], Deps{
+		Stdout:            os.Stdout,
+		Stderr:            os.Stderr,
+		Environ:           os.Environ(),
+		Euid:              os.Geteuid(),
+		Runner:            hostexec.OS{},
+		Dial:              (&net.Dialer{}).DialContext,
+		FindManagedConfig: alloy.FindManagedConfig,
+		InstallAlloy:      alloy.Install,
+		InstallPython:     python.Install,
+		RunPython:         python.Run,
+		LookPath:          exec.LookPath,
+		Exec:              execProcess,
+	})
+}
+
+// usageError is a command-line mistake: exit 2 with a usage hint.
+type usageError struct{ error }
+
+// Run executes args against the command tree and returns the exit code.
+func Run(version string, args []string, d Deps) int {
+	// Cobra's own errors (unknown command, bad flag, wrong args) all happen
+	// before PersistentPreRun, so anything failing earlier is a usage error.
+	started := false
+	root := NewRootCmd(version, d)
+	root.PersistentPreRun = func(*cobra.Command, []string) { started = true }
+	root.SetArgs(args)
+	cmd, err := root.ExecuteC()
+	if err == nil {
+		return 0
 	}
-	return 0
+	fmt.Fprintln(d.Stderr, "Error:", err)
+	var ue usageError
+	var ee *python.ExecError
+	switch {
+	case !started || errors.As(err, &ue):
+		fmt.Fprintf(d.Stderr, "Run '%s --help' for usage.\n", cmd.CommandPath())
+		return 2
+	case errors.As(err, &ee):
+		return ee.Code
+	}
+	return 1
 }
 
 // NewRootCmd builds the command tree.
-func NewRootCmd(version string) *cobra.Command {
+func NewRootCmd(version string, d Deps) *cobra.Command {
 	root := &cobra.Command{
-		Use:           "loghub",
-		Short:         "Onboard EC2 hosts and Python containers onto LogHub telemetry",
+		Use:   "loghub",
+		Short: "Onboard EC2 hosts and Python containers onto LogHub telemetry",
+		Long: `Onboard EC2 hosts and Python containers onto LogHub telemetry.
+
+On the host, Grafana Alloy ships container logs to Loki, host and app metrics
+to Prometheus (remote-write), app traces from its OTLP receiver (4317 gRPC /
+4318 HTTP) to Tempo, and eBPF profiles to Pyroscope. In the app container,
+'loghub run python' launches the app with OpenTelemetry, exporting OTLP
+http/protobuf to $LOGHUB_OTLP_ENDPOINT.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
+	root.SetOut(d.Stdout)
+	root.SetErr(d.Stderr)
 	root.AddCommand(&cobra.Command{
 		Use:   "version",
 		Short: "Print the loghub version",
@@ -34,5 +105,133 @@ func NewRootCmd(version string) *cobra.Command {
 			fmt.Fprintf(cmd.OutOrStdout(), "loghub %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
 		},
 	})
+	root.AddCommand(installCmd(d), runCmd(d), doctorCmd(d))
 	return root
+}
+
+func installCmd(d Deps) *cobra.Command {
+	var dest alloy.Destinations
+	var root string
+	var dryRun bool
+	cmd := &cobra.Command{
+		Use:   "install",
+		Short: "Install or reuse Grafana Alloy and apply the LogHub pipeline config",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			res, err := d.InstallAlloy(cmd.Context(), alloy.Options{
+				Runner: d.Runner, Root: root, Destinations: dest, DryRun: dryRun, Out: d.Stdout, Euid: d.Euid,
+			})
+			if err != nil {
+				return err
+			}
+			switch {
+			case dryRun:
+				fmt.Fprintf(d.Stdout, "Dry run: config %s validated; nothing changed.\n", res.ConfigPath)
+			case res.AlloyInstalled:
+				fmt.Fprintf(d.Stdout, "Alloy installed and configured (%s).\n", res.ConfigPath)
+			case res.Changed:
+				fmt.Fprintf(d.Stdout, "Alloy configured (%s).\n", res.ConfigPath)
+			default:
+				fmt.Fprintf(d.Stdout, "Alloy already up to date (%s).\n", res.ConfigPath)
+			}
+			return nil
+		},
+	}
+	f := cmd.Flags()
+	urlFlag := func(p *string, name, env, what string) {
+		f.StringVar(p, name, doctor.Getenv(d.Environ, env), what+" (env "+env+")")
+	}
+	urlFlag(&dest.LokiURL, "loki-url", "LOGHUB_LOKI_URL", "Loki push API URL")
+	urlFlag(&dest.PrometheusURL, "prometheus-url", "LOGHUB_PROMETHEUS_URL", "Prometheus remote-write URL")
+	urlFlag(&dest.TempoURL, "tempo-url", "LOGHUB_TEMPO_URL", "Tempo OTLP/HTTP URL")
+	urlFlag(&dest.PyroscopeURL, "pyroscope-url", "LOGHUB_PYROSCOPE_URL", "Pyroscope URL")
+	f.BoolVar(&dryRun, "dry-run", false, "render and validate the config, change nothing")
+	f.StringVar(&root, "root", "/", "filesystem prefix (tests)")
+	_ = f.MarkHidden("root")
+	cmd.AddCommand(installPythonCmd(d))
+	return cmd
+}
+
+func installPythonCmd(d Deps) *cobra.Command {
+	var py string
+	cmd := &cobra.Command{
+		Use:   "python",
+		Short: "Install OpenTelemetry instrumentation into the app's Python environment",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			res, err := d.InstallPython(cmd.Context(), python.InstallOptions{Runner: d.Runner, Python: py, Out: d.Stdout})
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(d.Stdout, "Python %s (%s)\nSelected:\n", res.PythonVersion, res.Python)
+			for _, p := range res.Selected {
+				fmt.Fprintf(d.Stdout, "  %s==%s\n", p.Name, p.Version)
+			}
+			if len(res.Skipped) > 0 {
+				fmt.Fprintln(d.Stdout, "Skipped:")
+				for _, s := range res.Skipped {
+					fmt.Fprintf(d.Stdout, "  %s\n", s)
+				}
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&py, "python", "", "interpreter (default $LOGHUB_PYTHON, then python3, then python)")
+	return cmd
+}
+
+func runCmd(d Deps) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "run",
+		Short: "Run an application with LogHub instrumentation",
+		Args:  cobra.NoArgs,
+		RunE: func(*cobra.Command, []string) error {
+			return usageError{errors.New("missing subcommand, e.g. loghub run python -- gunicorn app:app")}
+		},
+	}
+	cmd.AddCommand(&cobra.Command{
+		Use:   "python -- <command> [args...]",
+		Short: "Launch a Python app under opentelemetry-instrument",
+		Long: `Launch a Python app under opentelemetry-instrument, replacing this process.
+LOGHUB_SERVICE_NAME, LOGHUB_ENVIRONMENT and LOGHUB_OTLP_ENDPOINT are mapped to
+OpenTelemetry settings. Everything after -- is passed to the app unchanged.`,
+		Example: "  loghub run python -- gunicorn app:app",
+		Args:    cobra.ArbitraryArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if cmd.ArgsLenAtDash() != 0 || len(args) == 0 {
+				return usageError{errors.New("put the application command after --, e.g. loghub run python -- gunicorn app:app")}
+			}
+			return d.RunPython(args, python.RunOptions{Environ: d.Environ, LookPath: d.LookPath, Exec: d.Exec, Stderr: d.Stderr})
+		},
+	})
+	return cmd
+}
+
+func doctorCmd(d Deps) *cobra.Command {
+	opts := doctor.Options{Runner: d.Runner, Environ: d.Environ, Dial: d.Dial, FindManagedConfig: d.FindManagedConfig}
+	report := func(rs []doctor.Result) error {
+		if n := doctor.Print(d.Stdout, rs); n > 0 {
+			return fmt.Errorf("%d check(s) failed", n)
+		}
+		return nil
+	}
+	cmd := &cobra.Command{
+		Use:   "doctor",
+		Short: "Check Alloy and the local OTLP receiver on this host",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return report(doctor.Host(cmd.Context(), opts))
+		},
+	}
+	cmd.Flags().StringVar(&opts.Root, "root", "/", "filesystem prefix (tests)")
+	_ = cmd.Flags().MarkHidden("root")
+	cmd.AddCommand(&cobra.Command{
+		Use:   "python",
+		Short: "Check the instrumentation setup inside the app container",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return report(doctor.Python(cmd.Context(), opts))
+		},
+	})
+	return cmd
 }
