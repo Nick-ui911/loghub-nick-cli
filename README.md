@@ -1,0 +1,225 @@
+# LogHub CLI
+
+`loghub` is one static Linux binary (amd64 and arm64) that puts EC2 hosts and
+Python Docker services onto the LogHub telemetry pipeline:
+
+| Signal | Path |
+|---|---|
+| Logs | container stdout/stderr → Docker → Alloy (`loki.source.docker`) → **Loki** |
+| Metrics | host metrics (`prometheus.exporter.unix`) + app OTLP metrics → Alloy → **Prometheus remote-write** |
+| Traces | app OpenTelemetry → Alloy OTLP receiver (4317 gRPC / 4318 HTTP) → **Tempo** |
+| CPU profiles | Alloy eBPF profiler (`pyroscope.ebpf`) → **Pyroscope** |
+
+v1 covers Linux EC2, Docker and Python only. Node.js and npm/pip publishing come later.
+
+## How it is used
+
+1. **Once per EC2 host:** the platform team runs `sudo loghub install ...`, which installs
+   or reuses Grafana Alloy and applies the LogHub pipeline.
+2. **Image build:** the shared CI/CD template copies in the prebuilt `loghub` binary and
+   runs `loghub install python` after the app's Python dependencies are installed.
+3. **Deploy:** the template sets `LOGHUB_SERVICE_NAME`, `LOGHUB_ENVIRONMENT` and
+   `LOGHUB_OTLP_ENDPOINT`, plus the Docker labels `loghub.service` and
+   `loghub.environment`, which carry the same values.
+4. **Startup:** the app's existing command runs as `loghub run python -- <original command and args>`.
+
+Microservice repos need no edits when the shared workflow owns the image build and the
+start command.
+
+| Command | Where | What it does |
+|---|---|---|
+| `loghub install [--loki-url --prometheus-url --tempo-url --pyroscope-url] [--dry-run]` | EC2 host, as root | Install or reuse Alloy, then validate and apply the managed config, rolling back on failure. See [docs/alloy.md](docs/alloy.md). |
+| `loghub install python [--python PATH]` | image build | Install pinned OpenTelemetry packages and the approved instrumentors. See [docs/python.md](docs/python.md). |
+| `loghub run python -- <cmd> [args...]` | container start | Map `LOGHUB_*` to `OTEL_*`, then exec the command under `opentelemetry-instrument`. |
+| `loghub doctor` / `loghub doctor python` | host / container | Diagnostics. Exits 1 if any check fails. |
+| `loghub version` | anywhere | Print version and platform. |
+
+Exit codes: 0 success, 1 failure, 2 usage error. `run python` exits 127 if the command is
+not found and 126 if it is not executable. Once the app starts, its own exit status and
+signals apply, because loghub `exec`s into it.
+
+## Build
+
+You need either Go **1.27.5** or Docker. `scripts/go.sh` uses a local Go only if it is
+exactly 1.27.5. Otherwise it runs the pinned `golang:1.27.5-bookworm` image (by digest)
+with the repo mounted, so contributors don't need Go installed. Cobra is declared in
+`go.mod`/`go.sum` and fetched by the toolchain; nothing else is installed system-wide.
+
+```sh
+scripts/go.sh test ./...                      # unit + binary-level integration tests (Linux)
+scripts/go.sh test -race ./...
+scripts/go.sh vet ./...
+for arch in amd64 arm64; do
+  GOOS=linux GOARCH=$arch CGO_ENABLED=0 scripts/go.sh build -trimpath \
+    -ldflags "-s -w -X main.version=v0.1.0" -o dist/loghub-linux-$arch ./cmd/loghub
+done
+test/integration/docker-smoke.sh              # Docker end-to-end: real pip install, offline start, OTLP delivery
+```
+
+CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs gofmt, vet, test, race,
+coverage, both builds, and an arm64 smoke test under QEMU.
+[.github/workflows/release.yml](.github/workflows/release.yml) builds versioned binaries
+with `SHA256SUMS` on `v*` tags. Publishing a GitHub Release stays **off** until the
+repository variable `LOGHUB_RELEASE_ENABLED=true` is set; see that file's header.
+
+**Module path:** the module is `example.com/loghub-cli` because the final repository path
+is not decided yet. To change it, run
+`scripts/go.sh mod edit -module github.com/<org>/loghub-cli`, then replace
+`example.com/loghub-cli` in every `*.go` file.
+
+## Prepare the EC2 host (once)
+
+The four write routes live together at the top of the Alloy template shipped in the
+binary ([internal/alloy/loghub.alloy.tmpl](internal/alloy/loghub.alloy.tmpl)). The
+production URLs have not been supplied. The Grafana homepage URL alone does not give the
+write routes, so get each one from the platform owner:
+
+```sh
+sudo loghub install \
+  --loki-url       'https://REPLACE_ME_LOKI/loki/api/v1/push' \
+  --prometheus-url 'https://REPLACE_ME_PROMETHEUS/api/v1/write' \
+  --tempo-url      'https://REPLACE_ME_TEMPO_OTLP_HTTP' \
+  --pyroscope-url  'https://REPLACE_ME_PYROSCOPE'
+# or set LOGHUB_LOKI_URL / LOGHUB_PROMETHEUS_URL / LOGHUB_TEMPO_URL / LOGHUB_PYROSCOPE_URL
+```
+
+The installer rejects unresolved destinations **before it changes anything on the host**.
+That covers empty values, `REPLACE`/`CHANGE_ME`/`<>`/`{{}}` markers, and the
+`example.*`/`.invalid` domains, so the command above fails as written.
+
+- **`--dry-run`** shows the plan without changing anything.
+- **Existing pipelines** are preserved: loghub adds `loghub.alloy` next to them, and stops
+  with a CONFIG CONFLICT if it cannot do so safely.
+- **Rollback:** a failed activation restores the previous files and service state.
+- **Root:** Alloy runs as root through a systemd drop-in, because the eBPF profiler needs
+  it.
+- **Ports:** Alloy's OTLP receiver listens on `0.0.0.0:4317` and `0.0.0.0:4318`. Keep
+  those ports closed to the outside in the security group.
+
+Details are in [docs/alloy.md](docs/alloy.md). Check the host with `sudo loghub doctor`.
+
+Write auth (basic auth or tokens) is not templated yet. If the backends need it, add it
+before production.
+
+## Prepare a Python image (shared CI/CD template)
+
+Add these steps after the app's dependencies are installed, using the same interpreter or
+venv the app runs with. Set `LOGHUB_PYTHON=/path/to/venv/bin/python` if `python3` on
+`PATH` is not that interpreter.
+
+```dockerfile
+# ...the app's existing Dockerfile, ending with its dependency install, e.g.
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Added by the shared template: the prebuilt binary for the image's architecture.
+COPY loghub-linux-amd64 /usr/local/bin/loghub
+RUN loghub install python
+```
+
+`loghub install python` needs network access at build time. It pins OpenTelemetry
+**1.46.1 / 0.67b1**, installs only the approved instrumentors that bootstrap recommends
+for the installed libraries, runs `pip check`, and prints what it selected and skipped.
+Startup needs no network.
+
+## Configure and start (deploy)
+
+| Variable | Example (staging) | Becomes |
+|---|---|---|
+| `LOGHUB_SERVICE_NAME` | `dev-analysis-api` | `OTEL_SERVICE_NAME` |
+| `LOGHUB_ENVIRONMENT` | `staging` | `deployment.environment` and `deployment.environment.name` resource attributes |
+| `LOGHUB_OTLP_ENDPOINT` | `http://172.17.0.1:4318` | `OTEL_EXPORTER_OTLP_ENDPOINT` with `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` |
+
+**Protocol:** the launcher exports traces and metrics over **OTLP http/protobuf** to the
+host Alloy on port **4318**. Give the base URL only; the SDK appends `/v1/traces` and
+`/v1/metrics`. OTLP log export is off, because logs go through stdout.
+
+**Reachability:** the endpoint must be reachable **from inside the app container**.
+`127.0.0.1` points at the container itself. Use the Docker bridge gateway
+(`172.17.0.1` by default) or `host.docker.internal` with
+`--add-host=host.docker.internal:host-gateway`. Check from inside the container with
+`loghub doctor python`.
+
+**Consistent naming:** set the Docker labels to the same values. Alloy turns them into the
+`service_name` and `environment` labels on logs and profiles, so they match the trace and
+metric resource.
+
+### Staging example: Dev Analysis API under Gunicorn
+
+Keep the service's existing Gunicorn arguments exactly as they are and put
+`loghub run python --` in front. The command below is a stand-in; copy Dev Analysis API's
+real `CMD` verbatim.
+
+```sh
+# before
+gunicorn dev_analysis_api.wsgi:application --bind 0.0.0.0:8000 --workers 4 --timeout 120 --access-logfile -
+
+# after
+docker run -d --name dev-analysis-api \
+  --label loghub.service=dev-analysis-api --label loghub.environment=staging \
+  -e LOGHUB_SERVICE_NAME=dev-analysis-api \
+  -e LOGHUB_ENVIRONMENT=staging \
+  -e LOGHUB_OTLP_ENDPOINT=http://172.17.0.1:4318 \
+  --stop-timeout 30 \
+  -p 8000:8000 dev-analysis-api:<tag> \
+  loghub run python -- gunicorn dev_analysis_api.wsgi:application --bind 0.0.0.0:8000 --workers 4 --timeout 120 --access-logfile -
+```
+
+In a Dockerfile, use exec form so Gunicorn stays PID 1 and receives `SIGTERM`:
+`CMD ["loghub","run","python","--","gunicorn","dev_analysis_api.wsgi:application","--bind","0.0.0.0:8000","--workers","4","--timeout","120","--access-logfile","-"]`.
+
+- **Existing launcher:** if the command already starts with `opentelemetry-instrument`,
+  loghub does not wrap it a second time.
+- **Escape hatch:** `LOGHUB_DISABLED=true` starts the app untouched.
+- **`--stop-timeout 30`:** this leaves room for the final metrics flush. See the gunicorn
+  notes in [docs/python.md](docs/python.md).
+
+## Verify in staging
+
+Send some traffic to Dev Analysis API, then check:
+
+| Signal | Where | Query |
+|---|---|---|
+| Logs | Grafana → Explore → Loki | `{service_name="dev-analysis-api", environment="staging"}`, including Gunicorn access lines |
+| Host metrics | Prometheus/Mimir | `node_load1` and `count by (instance) (node_uname_info)`: one series per EC2 host |
+| App metrics | Prometheus/Mimir | `target_info{job="dev-analysis-api"}` and `count by (__name__) ({job="dev-analysis-api"})` (Alloy maps `service.name` to `job`) |
+| Traces | Tempo (TraceQL) | `{resource.service.name="dev-analysis-api" && resource.deployment.environment="staging"}`: one server span per request, with outbound HTTP/DB spans as children |
+| CPU profiles | Pyroscope | `process_cpu:cpu:nanoseconds:cpu:nanoseconds{service_name="dev-analysis-api"}`: a flame graph with Python/Gunicorn frames |
+
+Also check:
+
+- `sudo loghub doctor` on the host and `docker exec dev-analysis-api loghub doctor python`
+  in the container. All checks should be OK.
+- The env and labels match: the `service_name`/`environment` labels in Loki and Pyroscope
+  equal the trace resource attributes.
+- `docker stop dev-analysis-api` exits cleanly within the stop timeout, and the container's
+  exit code is Gunicorn's.
+
+## What has been verified, and what has not
+
+**Verified in this build** (pinned Go 1.27.5 container, Docker Desktop, amd64 host):
+
+- gofmt, vet, test, `-race` and coverage, both as root and as uid 1000.
+- Static linux/amd64 and linux/arm64 builds. `version` runs natively on amd64 and under
+  emulation on arm64.
+- `docker-smoke.sh` on python:3.12-slim:
+  - the real `pip` install and instrumentor selection
+  - Gunicorn starts with `--network none`
+  - a fake OTLP receiver got `POST /v1/traces` and `/v1/metrics`
+- `loghub install` inside `grafana/alloy:v1.22.1`, with the real `alloy fmt` and a faked
+  `systemctl`:
+  - the existing `config.alloy` is kept byte-for-byte
+  - the second run is a no-op
+  - `alloy run` loaded the existing and LogHub pipelines together with no config errors
+
+**Needs staging (or a disposable EC2) verification:**
+
+- A real apt/dnf install of Alloy from the Grafana repos.
+- systemd activation with the `User=root` drop-in, and rollback on a real service.
+- eBPF profiling on a real kernel.
+- Docker log collection and label mapping against a live daemon.
+- Delivery to the real Loki, Prometheus, Tempo and Pyroscope, which also needs the real
+  URLs and any auth.
+- Metrics from several Gunicorn workers.
+- Gunicorn `--preload`.
+- Ports 4317/4318 already taken by a non-Alloy process.
+- The GitHub Actions workflows (linted with actionlint, never run).

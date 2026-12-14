@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -52,6 +53,7 @@ func TestUsageErrors(t *testing.T) {
 		{[]string{"run", "python", "gunicorn"}, dash, "loghub run python"},
 		{[]string{"run", "python", "gunicorn", "--", "app:app"}, dash, "loghub run python"},
 		{[]string{"run", "python", "--bogus", "--", "app"}, "unknown flag: --bogus", "loghub run python"},
+		{[]string{"run", "python", "gunicorn", "-b", "x"}, "unknown shorthand flag: 'b' in -b; " + dash, "loghub run python"},
 	} {
 		code, out, errOut := run(Deps{}, tc.args...)
 		if code != 2 || out != "" ||
@@ -98,23 +100,21 @@ func TestInstall(t *testing.T) {
 		Runner: &hostexec.Fake{},
 		InstallAlloy: func(_ context.Context, o alloy.Options) (*alloy.Result, error) {
 			got = o
-			return &alloy.Result{AlloyInstalled: true, Changed: true, ConfigPath: "/etc/alloy/loghub.alloy"}, nil
+			fmt.Fprint(o.Out, "done\n")
+			return &alloy.Result{}, nil
 		},
 	}
 	code, out, _ := run(d, "install")
 	want := alloy.Destinations{LokiURL: "https://loki/push", PrometheusURL: "https://prom/write", TempoURL: "https://tempo:4318", PyroscopeURL: "https://pyro"}
-	if code != 0 || got.Destinations != want || got.Root != "/" || got.DryRun || got.Runner != d.Runner || got.Out == nil {
-		t.Fatalf("code %d opts %+v", code, got)
-	}
-	if out != "Alloy installed and configured (/etc/alloy/loghub.alloy).\n" {
-		t.Errorf("out %q", out)
+	if code != 0 || got.Destinations != want || got.Root != "/" || got.DryRun || got.Runner != d.Runner || out != "done\n" {
+		t.Fatalf("code %d out %q opts %+v", code, out, got)
 	}
 
 	d.Euid = 1000
-	code, out, _ = run(d, "install", "--loki-url", "https://other/push", "--root", "/tmp/r", "--dry-run")
+	code, _, _ = run(d, "install", "--loki-url", "https://other/push", "--root", "/tmp/r", "--dry-run")
 	if code != 0 || got.Destinations.LokiURL != "https://other/push" || got.Destinations.TempoURL != want.TempoURL ||
-		got.Root != "/tmp/r" || !got.DryRun || got.Euid != 1000 || !strings.HasPrefix(out, "Dry run") {
-		t.Fatalf("code %d out %q opts %+v", code, out, got)
+		got.Root != "/tmp/r" || !got.DryRun || got.Euid != 1000 {
+		t.Fatalf("code %d opts %+v", code, got)
 	}
 
 	d.InstallAlloy = func(context.Context, alloy.Options) (*alloy.Result, error) {
@@ -129,15 +129,11 @@ func TestInstallPython(t *testing.T) {
 	var got python.InstallOptions
 	d := Deps{InstallPython: func(_ context.Context, o python.InstallOptions) (*python.InstallResult, error) {
 		got = o
-		return &python.InstallResult{
-			Python: "/venv/bin/python", PythonVersion: "3.12.4",
-			Selected: []python.Package{{Name: "opentelemetry-distro", Version: "0.50b0"}},
-			Skipped:  []string{"opentelemetry-instrumentation-foo: not approved"},
-		}, nil
+		fmt.Fprint(o.Out, "report\n")
+		return &python.InstallResult{}, nil
 	}}
 	code, out, _ := run(d, "install", "python", "--python", "/venv/bin/python")
-	want := "Python 3.12.4 (/venv/bin/python)\nSelected:\n  opentelemetry-distro==0.50b0\nSkipped:\n  opentelemetry-instrumentation-foo: not approved\n"
-	if code != 0 || got.Python != "/venv/bin/python" || out != want {
+	if code != 0 || got.Python != "/venv/bin/python" || out != "report\n" {
 		t.Fatalf("code %d python %q out %q", code, got.Python, out)
 	}
 	d.InstallPython = func(context.Context, python.InstallOptions) (*python.InstallResult, error) {

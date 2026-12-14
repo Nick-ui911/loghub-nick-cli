@@ -118,23 +118,11 @@ func installCmd(d Deps) *cobra.Command {
 		Short: "Install or reuse Grafana Alloy and apply the LogHub pipeline config",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			res, err := d.InstallAlloy(cmd.Context(), alloy.Options{
+			// alloy.Install reports progress and its outcome to Out.
+			_, err := d.InstallAlloy(cmd.Context(), alloy.Options{
 				Runner: d.Runner, Root: root, Destinations: dest, DryRun: dryRun, Out: d.Stdout, Euid: d.Euid,
 			})
-			if err != nil {
-				return err
-			}
-			switch {
-			case dryRun:
-				fmt.Fprintf(d.Stdout, "Dry run: config %s validated; nothing changed.\n", res.ConfigPath)
-			case res.AlloyInstalled:
-				fmt.Fprintf(d.Stdout, "Alloy installed and configured (%s).\n", res.ConfigPath)
-			case res.Changed:
-				fmt.Fprintf(d.Stdout, "Alloy configured (%s).\n", res.ConfigPath)
-			default:
-				fmt.Fprintf(d.Stdout, "Alloy already up to date (%s).\n", res.ConfigPath)
-			}
-			return nil
+			return err
 		},
 	}
 	f := cmd.Flags()
@@ -159,21 +147,9 @@ func installPythonCmd(d Deps) *cobra.Command {
 		Short: "Install OpenTelemetry instrumentation into the app's Python environment",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			res, err := d.InstallPython(cmd.Context(), python.InstallOptions{Runner: d.Runner, Python: py, Out: d.Stdout})
-			if err != nil {
-				return err
-			}
-			fmt.Fprintf(d.Stdout, "Python %s (%s)\nSelected:\n", res.PythonVersion, res.Python)
-			for _, p := range res.Selected {
-				fmt.Fprintf(d.Stdout, "  %s==%s\n", p.Name, p.Version)
-			}
-			if len(res.Skipped) > 0 {
-				fmt.Fprintln(d.Stdout, "Skipped:")
-				for _, s := range res.Skipped {
-					fmt.Fprintf(d.Stdout, "  %s\n", s)
-				}
-			}
-			return nil
+			// python.Install prints the selection report to Out.
+			_, err := d.InstallPython(cmd.Context(), python.InstallOptions{Runner: d.Runner, Python: py, Out: d.Stdout})
+			return err
 		},
 	}
 	cmd.Flags().StringVar(&py, "python", "", "interpreter (default $LOGHUB_PYTHON, then python3, then python)")
@@ -189,7 +165,8 @@ func runCmd(d Deps) *cobra.Command {
 			return usageError{errors.New("missing subcommand, e.g. loghub run python -- gunicorn app:app")}
 		},
 	}
-	cmd.AddCommand(&cobra.Command{
+	const needDash = "put the application command after --, e.g. loghub run python -- gunicorn app:app"
+	py := &cobra.Command{
 		Use:   "python -- <command> [args...]",
 		Short: "Launch a Python app under opentelemetry-instrument",
 		Long: `Launch a Python app under opentelemetry-instrument, replacing this process.
@@ -199,11 +176,16 @@ OpenTelemetry settings. Everything after -- is passed to the app unchanged.`,
 		Args:    cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if cmd.ArgsLenAtDash() != 0 || len(args) == 0 {
-				return usageError{errors.New("put the application command after --, e.g. loghub run python -- gunicorn app:app")}
+				return usageError{errors.New(needDash)}
 			}
 			return d.RunPython(args, python.RunOptions{Environ: d.Environ, LookPath: d.LookPath, Exec: d.Exec, Stderr: d.Stderr})
 		},
+	}
+	// App flags typed without the -- separator (e.g. `gunicorn -b x`) land here.
+	py.SetFlagErrorFunc(func(_ *cobra.Command, err error) error {
+		return usageError{fmt.Errorf("%w; %s", err, needDash)}
 	})
+	cmd.AddCommand(py)
 	return cmd
 }
 
