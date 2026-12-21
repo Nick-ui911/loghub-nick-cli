@@ -57,7 +57,8 @@ fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || fail "download failed: $base/SHA25
 
 dir="${LOGHUB_INSTALL_DIR:-/usr/local/bin}"
 sudo=""
-if [ "$(id -u)" != 0 ] && ! { [ -d "$dir" ] && [ -w "$dir" ]; }; then
+# Only use sudo when the directory can't be created or written without it.
+if [ "$(id -u)" != 0 ] && ! { mkdir -p "$dir" 2>/dev/null && [ -w "$dir" ]; }; then
   command -v sudo >/dev/null 2>&1 || fail "$dir is not writable; re-run as root"
   sudo=sudo
 fi
