@@ -69,6 +69,22 @@ is not decided yet. To change it, run
 
 ## Prepare the EC2 host (once)
 
+Install the CLI. The installer picks the right binary for x86_64 or Graviton (arm64),
+verifies it against the release's `SHA256SUMS`, and puts it in `/usr/local/bin`:
+
+```sh
+curl -fsSL https://github.com/<org>/loghub-cli/releases/latest/download/install.sh | sudo sh
+# pin a version:      ... | sudo LOGHUB_VERSION=v1.0.0 sh
+# internal mirror:    ... | sudo LOGHUB_BASE_URL=https://<s3-or-artifactory>/loghub/v1.0.0 sh
+```
+
+The release workflow attaches `install.sh` to every release, with the repository path
+filled in. If the repository is **private**, GitHub release downloads need a token. In
+that case copy each release's files (`loghub-linux-*`, `SHA256SUMS`, `install.sh`) to an
+internal HTTPS location the hosts can reach, and use `LOGHUB_BASE_URL`. You can also run
+the same one-liner from EC2 user data, SSM Run Command, or your AMI build, so new hosts
+come up ready.
+
 The four write routes live together at the top of the Alloy template shipped in the
 binary ([internal/alloy/loghub.alloy.tmpl](internal/alloy/loghub.alloy.tmpl)). The
 production URLs have not been supplied. The Grafana homepage URL alone does not give the
@@ -115,6 +131,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY loghub-linux-amd64 /usr/local/bin/loghub
 RUN loghub install python
 ```
+
+To fetch the binary straight from a release instead of shipping it with the template, use
+`ADD --checksum=sha256:<from SHA256SUMS> --chmod=755 https://github.com/<org>/loghub-cli/releases/download/v1.0.0/loghub-linux-amd64 /usr/local/bin/loghub`
+(Dockerfile syntax 1.6 or newer).
 
 `loghub install python` needs network access at build time. It pins OpenTelemetry
 **1.46.1 / 0.67b1**, installs only the approved instrumentors that bootstrap recommends

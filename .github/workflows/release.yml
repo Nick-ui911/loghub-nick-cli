@@ -1,5 +1,7 @@
-# Release: builds linux/amd64 + linux/arm64 binaries with SHA256SUMS and uploads
-# them as a workflow artifact on every v* tag push or manual run.
+# Release: builds linux/amd64 + linux/arm64 binaries with SHA256SUMS and the
+# one-line installer (install.sh), and uploads them as a workflow artifact on
+# every v* tag push or manual run. Once published, hosts install with:
+#   curl -fsSL https://github.com/<org>/<repo>/releases/latest/download/install.sh | sudo sh
 #
 # Publishing a GitHub Release is DISABLED. The `publish` job only runs when the
 # repository variable LOGHUB_RELEASE_ENABLED is "true". To enable it:
@@ -53,6 +55,8 @@ jobs:
               -ldflags "-s -w -X main.version=$VERSION" -o "dist/loghub-linux-$arch" ./cmd/loghub
           done
           (cd dist && sha256sum loghub-linux-* > SHA256SUMS && cat SHA256SUMS)
+          # The one-line installer, pointed at this repo's releases.
+          sed "s|__GITHUB_REPOSITORY__|$GITHUB_REPOSITORY|" scripts/install.sh > dist/install.sh
       - name: Check embedded version
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -80,5 +84,5 @@ jobs:
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.build.outputs.version }}
         run: |
-          gh release create "$VERSION" dist/loghub-linux-amd64 dist/loghub-linux-arm64 dist/SHA256SUMS \
+          gh release create "$VERSION" dist/loghub-linux-amd64 dist/loghub-linux-arm64 dist/SHA256SUMS dist/install.sh \
             --title "$VERSION" --generate-notes --target "$GITHUB_SHA"
