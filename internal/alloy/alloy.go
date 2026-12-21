@@ -16,7 +16,7 @@ import (
 	"strings"
 	"text/template"
 
-	"example.com/loghub-cli/internal/hostexec"
+	"github.com/Nick-ui911/loghub-nick-cli/internal/hostexec"
 )
 
 // ManagedConfigName is the file loghub owns inside Alloy's config directory.

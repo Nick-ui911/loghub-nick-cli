@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs the loghub CLI on a Linux host (amd64 or arm64):
 #
-#   curl -fsSL https://github.com/<org>/loghub-cli/releases/latest/download/install.sh | sudo sh
+#   curl -fsSL https://github.com/Nick-ui911/loghub-nick-cli/releases/latest/download/install.sh | sudo sh
 #
 # Environment (all optional):
 #   LOGHUB_VERSION      release tag to install, e.g. v1.2.0 (default: latest)

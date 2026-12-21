@@ -12,7 +12,7 @@ import (
 	"strconv"
 	"strings"
 
-	"example.com/loghub-cli/internal/hostexec"
+	"github.com/Nick-ui911/loghub-nick-cli/internal/hostexec"
 )
 
 // The three deployment variables loghub maps to OpenTelemetry settings.

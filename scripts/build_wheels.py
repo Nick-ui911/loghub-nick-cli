@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Packages the prebuilt loghub binaries as PyPI wheels (distribution "loghub-cli").
 
-    python3 scripts/build_wheels.py v1.2.0 dist [--source-url https://github.com/<org>/loghub-cli]
+    python3 scripts/build_wheels.py v1.2.0 dist [--source-url https://github.com/Nick-ui911/loghub-nick-cli]
 
 Reads dist/loghub-linux-{amd64,arm64} and writes one wheel per architecture into dist/.
 The wheel holds no Python code: pip installs the static binary as the `loghub`

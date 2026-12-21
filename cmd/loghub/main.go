@@ -4,7 +4,7 @@ package main
 import (
 	"os"
 
-	"example.com/loghub-cli/internal/cli"
+	"github.com/Nick-ui911/loghub-nick-cli/internal/cli"
 )
 
 // version is set at release time with -ldflags "-X main.version=v1.2.3".

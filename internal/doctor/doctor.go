@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"example.com/loghub-cli/internal/hostexec"
-	"example.com/loghub-cli/internal/python"
+	"github.com/Nick-ui911/loghub-nick-cli/internal/hostexec"
+	"github.com/Nick-ui911/loghub-nick-cli/internal/python"
 )
 
 // Status is a check outcome. Only Fail makes the doctor command fail.

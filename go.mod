@@ -1,4 +1,4 @@
-module example.com/loghub-cli
+module github.com/Nick-ui911/loghub-nick-cli
 
 go 1.27.5
 

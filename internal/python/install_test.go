@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"example.com/loghub-cli/internal/hostexec"
+	"github.com/Nick-ui911/loghub-nick-cli/internal/hostexec"
 )
 
 const fakeBootstrap = `opentelemetry-instrumentation-asyncio==0.67b1

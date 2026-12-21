@@ -13,9 +13,9 @@ import (
 	"strings"
 	"testing"
 
-	"example.com/loghub-cli/internal/alloy"
-	"example.com/loghub-cli/internal/hostexec"
-	"example.com/loghub-cli/internal/python"
+	"github.com/Nick-ui911/loghub-nick-cli/internal/alloy"
+	"github.com/Nick-ui911/loghub-nick-cli/internal/hostexec"
+	"github.com/Nick-ui911/loghub-nick-cli/internal/python"
 )
 
 // run executes the CLI with d (Stdout/Stderr are replaced) and returns code, stdout, stderr.

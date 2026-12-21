@@ -1,7 +1,7 @@
 # Release: builds linux/amd64 + linux/arm64 binaries with SHA256SUMS and the
 # one-line installer (install.sh), and uploads them as a workflow artifact on
 # every v* tag push or manual run. Once published, hosts install with:
-#   curl -fsSL https://github.com/<org>/<repo>/releases/latest/download/install.sh | sudo sh
+#   curl -fsSL https://github.com/Nick-ui911/loghub-nick-cli/releases/latest/download/install.sh | sudo sh
 #
 # Publishing a GitHub Release is DISABLED. The `publish` job only runs when the
 # repository variable LOGHUB_RELEASE_ENABLED is "true". To enable it:

@@ -73,7 +73,7 @@ repository variable:
 
 | Where | Command |
 |---|---|
-| Any Linux host (EC2) | `curl -fsSL https://github.com/<org>/loghub-cli/releases/latest/download/install.sh \| sudo sh` |
+| Any Linux host (EC2) | `curl -fsSL https://github.com/Nick-ui911/loghub-nick-cli/releases/latest/download/install.sh \| sudo sh` |
 | Python environment or Docker image | `pip install loghub-cli` |
 
 Both give the same `loghub` binary for Linux x86_64 and arm64. On the PyPI name: the
@@ -81,10 +81,7 @@ package is `loghub-cli` because `loghub` already belongs to an unrelated project
 command is still `loghub`. System pip on recent distros refuses global installs, so on
 hosts use the installer or `pipx install loghub-cli`.
 
-**Module path:** the module is `example.com/loghub-cli` because the final repository path
-is not decided yet. To change it, run
-`scripts/go.sh mod edit -module github.com/<org>/loghub-cli`, then replace
-`example.com/loghub-cli` in every `*.go` file.
+The Go module is `github.com/Nick-ui911/loghub-nick-cli`.
 
 ## Prepare the EC2 host (once)
 
@@ -92,7 +89,7 @@ Install the CLI. The installer picks the right binary for x86_64 or Graviton (ar
 verifies it against the release's `SHA256SUMS`, and puts it in `/usr/local/bin`:
 
 ```sh
-curl -fsSL https://github.com/<org>/loghub-cli/releases/latest/download/install.sh | sudo sh
+curl -fsSL https://github.com/Nick-ui911/loghub-nick-cli/releases/latest/download/install.sh | sudo sh
 # pin a version:      ... | sudo LOGHUB_VERSION=v1.0.0 sh
 # internal mirror:    ... | sudo LOGHUB_BASE_URL=https://<s3-or-artifactory>/loghub/v1.0.0 sh
 ```

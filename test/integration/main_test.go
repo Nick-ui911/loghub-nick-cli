@@ -34,7 +34,7 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	loghubBin = filepath.Join(dir, "loghub")
-	build := exec.Command("go", "build", "-ldflags", "-X main.version="+testVersion, "-o", loghubBin, "example.com/loghub-cli/cmd/loghub")
+	build := exec.Command("go", "build", "-ldflags", "-X main.version="+testVersion, "-o", loghubBin, "github.com/Nick-ui911/loghub-nick-cli/cmd/loghub")
 	build.Stdout, build.Stderr = os.Stderr, os.Stderr
 	if err := build.Run(); err != nil {
 		fmt.Fprintln(os.Stderr, "building loghub:", err)

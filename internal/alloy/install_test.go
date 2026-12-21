@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"example.com/loghub-cli/internal/hostexec"
+	"github.com/Nick-ui911/loghub-nick-cli/internal/hostexec"
 )
 
 func TestMain(m *testing.M) {
