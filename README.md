@@ -164,7 +164,7 @@ Startup needs no network.
 
 | Variable | Example (staging) | Becomes |
 |---|---|---|
-| `LOGHUB_SERVICE_NAME` | `dev-analysis-api` | `OTEL_SERVICE_NAME` |
+| `LOGHUB_SERVICE_NAME` | `my-api` | `OTEL_SERVICE_NAME` |
 | `LOGHUB_ENVIRONMENT` | `staging` | `deployment.environment` and `deployment.environment.name` resource attributes |
 | `LOGHUB_OTLP_ENDPOINT` | `http://172.17.0.1:4318` | `OTEL_EXPORTER_OTLP_ENDPOINT` with `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` |
 
@@ -182,29 +182,29 @@ host Alloy on port **4318**. Give the base URL only; the SDK appends `/v1/traces
 `service_name` and `environment` labels on logs and profiles, so they match the trace and
 metric resource.
 
-### Staging example: Dev Analysis API under Gunicorn
+### Example: a Gunicorn service
 
 Keep the service's existing Gunicorn arguments exactly as they are and put
-`loghub run python --` in front. The command below is a stand-in; copy Dev Analysis API's
+`loghub run python --` in front. The command below is an example; copy your service's
 real `CMD` verbatim.
 
 ```sh
 # before
-gunicorn dev_analysis_api.wsgi:application --bind 0.0.0.0:8000 --workers 4 --timeout 120 --access-logfile -
+gunicorn myapp.wsgi:application --bind 0.0.0.0:8000 --workers 4 --timeout 120 --access-logfile -
 
 # after
-docker run -d --name dev-analysis-api \
-  --label loghub.service=dev-analysis-api --label loghub.environment=staging \
-  -e LOGHUB_SERVICE_NAME=dev-analysis-api \
+docker run -d --name my-api \
+  --label loghub.service=my-api --label loghub.environment=staging \
+  -e LOGHUB_SERVICE_NAME=my-api \
   -e LOGHUB_ENVIRONMENT=staging \
   -e LOGHUB_OTLP_ENDPOINT=http://172.17.0.1:4318 \
   --stop-timeout 30 \
-  -p 8000:8000 dev-analysis-api:<tag> \
-  loghub run python -- gunicorn dev_analysis_api.wsgi:application --bind 0.0.0.0:8000 --workers 4 --timeout 120 --access-logfile -
+  -p 8000:8000 my-api:<tag> \
+  loghub run python -- gunicorn myapp.wsgi:application --bind 0.0.0.0:8000 --workers 4 --timeout 120 --access-logfile -
 ```
 
 In a Dockerfile, use exec form so Gunicorn stays PID 1 and receives `SIGTERM`:
-`CMD ["loghub","run","python","--","gunicorn","dev_analysis_api.wsgi:application","--bind","0.0.0.0:8000","--workers","4","--timeout","120","--access-logfile","-"]`.
+`CMD ["loghub","run","python","--","gunicorn","myapp.wsgi:application","--bind","0.0.0.0:8000","--workers","4","--timeout","120","--access-logfile","-"]`.
 
 - **Existing launcher:** if the command already starts with `opentelemetry-instrument`,
   loghub does not wrap it a second time.
@@ -214,23 +214,23 @@ In a Dockerfile, use exec form so Gunicorn stays PID 1 and receives `SIGTERM`:
 
 ## Verify in staging
 
-Send some traffic to Dev Analysis API, then check:
+Send some traffic to the service, then check (using the example names):
 
 | Signal | Where | Query |
 |---|---|---|
-| Logs | Grafana → Explore → Loki | `{service_name="dev-analysis-api", environment="staging"}`, including Gunicorn access lines |
+| Logs | Grafana → Explore → Loki | `{service_name="my-api", environment="staging"}`, including Gunicorn access lines |
 | Host metrics | Prometheus/Mimir | `node_load1` and `count by (instance) (node_uname_info)`: one series per EC2 host |
-| App metrics | Prometheus/Mimir | `target_info{job="dev-analysis-api"}` and `count by (__name__) ({job="dev-analysis-api"})` (Alloy maps `service.name` to `job`) |
-| Traces | Tempo (TraceQL) | `{resource.service.name="dev-analysis-api" && resource.deployment.environment="staging"}`: one server span per request, with outbound HTTP/DB spans as children |
-| CPU profiles | Pyroscope | `process_cpu:cpu:nanoseconds:cpu:nanoseconds{service_name="dev-analysis-api"}`: a flame graph with Python/Gunicorn frames |
+| App metrics | Prometheus/Mimir | `target_info{job="my-api"}` and `count by (__name__) ({job="my-api"})` (Alloy maps `service.name` to `job`) |
+| Traces | Tempo (TraceQL) | `{resource.service.name="my-api" && resource.deployment.environment="staging"}`: one server span per request, with outbound HTTP/DB spans as children |
+| CPU profiles | Pyroscope | `process_cpu:cpu:nanoseconds:cpu:nanoseconds{service_name="my-api"}`: a flame graph with Python/Gunicorn frames |
 
 Also check:
 
-- `sudo loghub doctor` on the host and `docker exec dev-analysis-api loghub doctor python`
+- `sudo loghub doctor` on the host and `docker exec my-api loghub doctor python`
   in the container. All checks should be OK.
 - The env and labels match: the `service_name`/`environment` labels in Loki and Pyroscope
   equal the trace resource attributes.
-- `docker stop dev-analysis-api` exits cleanly within the stop timeout, and the container's
+- `docker stop my-api` exits cleanly within the stop timeout, and the container's
   exit code is Gunicorn's.
 
 ## What has been verified, and what has not
