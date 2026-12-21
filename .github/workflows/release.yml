@@ -57,6 +57,8 @@ jobs:
           (cd dist && sha256sum loghub-linux-* > SHA256SUMS && cat SHA256SUMS)
           # The one-line installer, pointed at this repo's releases.
           sed "s|__GITHUB_REPOSITORY__|$GITHUB_REPOSITORY|" scripts/install.sh > dist/install.sh
+          # PyPI wheels (loghub-cli) wrapping the same binaries.
+          python3 scripts/build_wheels.py "$VERSION" dist --source-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
       - name: Check embedded version
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -86,3 +88,25 @@ jobs:
         run: |
           gh release create "$VERSION" dist/loghub-linux-amd64 dist/loghub-linux-arm64 dist/SHA256SUMS dist/install.sh \
             --title "$VERSION" --generate-notes --target "$GITHUB_SHA"
+
+  # Publishes the wheels to public PyPI as `loghub-cli` (pip install loghub-cli).
+  # DISABLED until the repository variable LOGHUB_PYPI_ENABLED is "true". Uses PyPI
+  # trusted publishing (OIDC), so no API token is stored. One-time setup on pypi.org:
+  #   Account > Publishing > Add a new pending publisher: project loghub-cli,
+  #   this repository's owner and name, workflow release.yml, environment pypi.
+  # Then create a GitHub environment named "pypi" (Settings > Environments).
+  pypi:
+    needs: build
+    if: vars.LOGHUB_PYPI_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: loghub-${{ needs.build.outputs.version }}
+          path: dist
+      - name: Keep only the wheels
+        run: find dist -type f ! -name '*.whl' -delete && ls dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

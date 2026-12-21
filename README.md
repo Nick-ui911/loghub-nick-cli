@@ -57,10 +57,29 @@ test/integration/docker-smoke.sh              # Docker end-to-end: real pip inst
 ```
 
 CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs gofmt, vet, test, race,
-coverage, both builds, and an arm64 smoke test under QEMU.
-[.github/workflows/release.yml](.github/workflows/release.yml) builds versioned binaries
-with `SHA256SUMS` on `v*` tags. Publishing a GitHub Release stays **off** until the
-repository variable `LOGHUB_RELEASE_ENABLED=true` is set; see that file's header.
+coverage, both builds, an arm64 smoke test under QEMU, and a wheel install.
+
+[.github/workflows/release.yml](.github/workflows/release.yml) runs on `v*` tags. It builds
+the binaries with `SHA256SUMS` and `install.sh`, plus the PyPI wheels
+(`scripts/build_wheels.py`). Both ways of publishing stay **off** until you set a
+repository variable:
+
+| Variable | Publishes |
+|---|---|
+| `LOGHUB_RELEASE_ENABLED=true` | the GitHub Release: binaries, checksums and installer |
+| `LOGHUB_PYPI_ENABLED=true` | `loghub-cli` on public PyPI, through trusted publishing; set up as described in the workflow comments |
+
+## Install
+
+| Where | Command |
+|---|---|
+| Any Linux host (EC2) | `curl -fsSL https://github.com/<org>/loghub-cli/releases/latest/download/install.sh \| sudo sh` |
+| Python environment or Docker image | `pip install loghub-cli` |
+
+Both give the same `loghub` binary for Linux x86_64 and arm64. On the PyPI name: the
+package is `loghub-cli` because `loghub` already belongs to an unrelated project, but the
+command is still `loghub`. System pip on recent distros refuses global installs, so on
+hosts use the installer or `pipx install loghub-cli`.
 
 **Module path:** the module is `example.com/loghub-cli` because the final repository path
 is not decided yet. To change it, run
@@ -127,14 +146,14 @@ venv the app runs with. Set `LOGHUB_PYTHON=/path/to/venv/bin/python` if `python3
 # ...the app's existing Dockerfile, ending with its dependency install, e.g.
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Added by the shared template: the prebuilt binary for the image's architecture.
-COPY loghub-linux-amd64 /usr/local/bin/loghub
-RUN loghub install python
+# Added by the shared template. The loghub-cli wheel carries the static binary for
+# the image's CPU (x86_64 or arm64, glibc or Alpine) and puts `loghub` on PATH.
+RUN pip install --no-cache-dir loghub-cli==1.0.0 && loghub install python
 ```
 
-To fetch the binary straight from a release instead of shipping it with the template, use
-`ADD --checksum=sha256:<from SHA256SUMS> --chmod=755 https://github.com/<org>/loghub-cli/releases/download/v1.0.0/loghub-linux-amd64 /usr/local/bin/loghub`
-(Dockerfile syntax 1.6 or newer).
+`pip install loghub-cli` adds no Python dependencies; it only installs the `loghub`
+command into the same environment (`/usr/local/bin`, or `<venv>/bin`). Templates that
+can't reach PyPI can `COPY` the release binary to `/usr/local/bin/loghub` instead.
 
 `loghub install python` needs network access at build time. It pins OpenTelemetry
 **1.46.1 / 0.67b1**, installs only the approved instrumentors that bootstrap recommends

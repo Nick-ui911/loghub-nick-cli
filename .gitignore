@@ -4,3 +4,4 @@ coverage.out
 *.test
 /loghub
 .claude/worktrees/
+__pycache__/
