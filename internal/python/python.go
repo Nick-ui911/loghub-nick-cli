@@ -21,7 +21,7 @@ const (
 	EnvEnvironment  = "LOGHUB_ENVIRONMENT"
 	EnvOTLPEndpoint = "LOGHUB_OTLP_ENDPOINT"
 )
- 
+
 // Tested OpenTelemetry release: core (api/sdk/exporter) and the matching contrib release.
 const (
 	CoreVersion    = "1.46.1"
