@@ -3,7 +3,10 @@ package python
 import (
 	"bytes"
 	"context"
+	"os"
+	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -66,10 +69,22 @@ func (s scenario) runner() *hostexec.Fake {
 func TestInstallSuccess(t *testing.T) {
 	t.Setenv("LOGHUB_PYTHON", "")
 	f := scenario{}.runner()
+	wheelExisted := false
+	py := f.Handlers["python3"]
+	f.Handlers["python3"] = func(args []string) ([]byte, error) {
+		if last := args[len(args)-1]; strings.HasSuffix(last, ".whl") {
+			_, err := os.Stat(last)
+			wheelExisted = err == nil
+		}
+		return py(args)
+	}
 	var out bytes.Buffer
 	res, err := Install(context.Background(), InstallOptions{Runner: f, Out: &out})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !wheelExisted {
+		t.Error("pip install did not get an existing loghub-instrumentation wheel")
 	}
 	if res.Python != "/usr/local/bin/python3" || res.PythonVersion != "3.12.4" {
 		t.Errorf("interpreter: %+v", res)
@@ -79,6 +94,7 @@ func TestInstallSuccess(t *testing.T) {
 		{"opentelemetry-instrumentation-wsgi", ContribVersion},
 		{"opentelemetry-instrumentation-flask", ContribVersion},
 		{"opentelemetry-instrumentation-requests", ContribVersion},
+		{InstrumentationName, instrumentationVersion()},
 	}
 	if want := append(append([]Package(nil), corePackages...), wantInstr...); !reflect.DeepEqual(res.Selected, want) {
 		t.Errorf("selected:\n got %v\nwant %v", res.Selected, want)
@@ -97,11 +113,15 @@ func TestInstallSuccess(t *testing.T) {
 		"python3 -m pip --version",
 		pipInstall + "opentelemetry-api==1.46.1 opentelemetry-sdk==1.46.1 opentelemetry-exporter-otlp-proto-http==1.46.1 opentelemetry-distro==0.67b1 opentelemetry-instrumentation==0.67b1",
 		"python3 -c " + bootstrapScript,
-		pipInstall + "opentelemetry-instrumentation-logging==0.67b1 opentelemetry-instrumentation-wsgi==0.67b1 opentelemetry-instrumentation-flask==0.67b1 opentelemetry-instrumentation-requests==0.67b1",
+		pipInstall + "opentelemetry-instrumentation-logging==0.67b1 opentelemetry-instrumentation-wsgi==0.67b1 opentelemetry-instrumentation-flask==0.67b1 opentelemetry-instrumentation-requests==0.67b1 WHEEL",
 		"python3 -m pip check",
 		"python3 -c " + verifyScript,
 	}
-	if got := f.Calls(); !reflect.DeepEqual(got, wantCalls) {
+	got := f.Calls()
+	for i := range got {
+		got[i] = regexp.MustCompile(`\S+loghub_instrumentation-\S+-py3-none-any\.whl$`).ReplaceAllString(got[i], "WHEEL")
+	}
+	if !reflect.DeepEqual(got, wantCalls) {
 		t.Errorf("calls:\n got %q\nwant %q", got, wantCalls)
 	}
 
@@ -110,6 +130,7 @@ func TestInstallSuccess(t *testing.T) {
 		"launcher:    /fake/bin/opentelemetry-instrument",
 		"    opentelemetry-sdk==1.46.1\n",
 		"    opentelemetry-instrumentation-flask==0.67b1\n",
+		"    loghub-instrumentation==1.0.0+g",
 		"  skipped:\n    opentelemetry-instrumentation-asyncio: not on the LogHub approved list\n",
 	} {
 		if !strings.Contains(out.String(), s) {
@@ -118,6 +139,14 @@ func TestInstallSuccess(t *testing.T) {
 	}
 	if strings.Contains(out.String(), "warning") {
 		t.Errorf("unexpected warning:\n%s", out.String())
+	}
+}
+
+func TestInstallTempDirFailure(t *testing.T) {
+	t.Setenv("LOGHUB_PYTHON", "")
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
+	if _, err := Install(context.Background(), InstallOptions{Runner: scenario{}.runner()}); err == nil || !strings.Contains(err.Error(), "missing") {
+		t.Errorf("want a temp dir error, got %v", err)
 	}
 }
 

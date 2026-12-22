@@ -108,7 +108,7 @@ func (p Package) String() string { return p.Name + "==" + p.Version }
 type InstallResult struct {
 	Python        string    // interpreter used
 	PythonVersion string    // e.g. "3.12.4"
-	Selected      []Package // everything installed: core packages plus approved instrumentors
+	Selected      []Package // everything installed: core packages, approved instrumentors, loghub-instrumentation
 	Skipped       []string  // bootstrap candidates that are not approved, with reason
 }
 
@@ -162,12 +162,20 @@ func Install(ctx context.Context, opts InstallOptions) (*InstallResult, error) {
 		return nil, fmt.Errorf("list instrumentation candidates (opentelemetry-bootstrap): %w", err)
 	}
 	instr, skipped := selectInstrumentors(string(raw))
-	if len(instr) > 0 {
-		fmt.Fprintf(out, "Installing %d instrumentation packages...\n", len(instr))
-		if err := pipInstall(ctx, r, py, instr); err != nil {
-			return nil, err
-		}
+	tmp, err := os.MkdirTemp("", "loghub-")
+	if err != nil {
+		return nil, err
 	}
+	defer os.RemoveAll(tmp)
+	wheel, own, err := writeInstrumentationWheel(tmp)
+	if err != nil {
+		return nil, fmt.Errorf("write the %s wheel: %w", InstrumentationName, err)
+	}
+	fmt.Fprintf(out, "Installing %d instrumentation packages...\n", len(instr)+1)
+	if err := pipInstall(ctx, r, py, instr, wheel); err != nil {
+		return nil, err
+	}
+	instr = append(instr, own)
 
 	if raw, err := r.Run(ctx, py, "-m", "pip", "check"); err != nil {
 		detail := strings.TrimSpace(string(raw))
@@ -214,11 +222,12 @@ func findPython(r hostexec.Runner, py string) (string, error) {
 	return "", errors.New("no Python interpreter found (tried python3 and python on PATH); set LOGHUB_PYTHON to the application's interpreter")
 }
 
-func pipInstall(ctx context.Context, r hostexec.Runner, py string, pkgs []Package) error {
+func pipInstall(ctx context.Context, r hostexec.Runner, py string, pkgs []Package, files ...string) error {
 	args := []string{"-m", "pip", "install", "--no-input", "--disable-pip-version-check"}
 	for _, p := range pkgs {
 		args = append(args, p.String())
 	}
+	args = append(args, files...)
 	if _, err := r.Run(ctx, py, args...); err != nil {
 		return fmt.Errorf("pip install failed: %w", err)
 	}

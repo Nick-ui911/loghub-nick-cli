@@ -157,6 +157,23 @@ can't reach PyPI can `COPY` the release binary to `/usr/local/bin/loghub` instea
 for the installed libraries, runs `pip check`, and prints what it selected and skipped.
 The approved list is in [docs/python.md](docs/python.md#approved-instrumentors). It includes
 `threading`, which carries trace context into threads and thread pools and adds no spans.
+
+### Libraries and functions without instrumentation
+
+`loghub install python` also installs LogHub's own package, `loghub-instrumentation`, which
+adds spans where OpenTelemetry has no instrumentor. It needs no service code:
+
+- **APScheduler 3.x:** one `job <id>` span per job run, with `job.id`, `job.name`,
+  `job.func` and `job.scheduled_run_time`. A failing job gets status ERROR.
+- **clickhouse-connect:** one `clickhouse.<method>` span per call, with `db.system`,
+  `db.name`, `server.address`, `server.port` and `db.statement`. The statement is the SQL,
+  including any literal values written into it.
+- **Anything else:** `LOGHUB_TRACE_FUNCTIONS=app.billing:run_invoices, app.export:Exporter.build`
+  gives one span per call of each listed function or method.
+
+Service code is needed only for business attributes, such as an `order_id`, which no tool
+can work out. Supported versions, attributes and limits are in
+[docs/python.md](docs/python.md#libraries-and-functions-without-instrumentation).
 Startup needs no network.
 
 ## Configure and start (deploy)
@@ -239,6 +256,7 @@ Also check:
   OK    LOGHUB_ENVIRONMENT        staging
   OK    LOGHUB_OTLP_ENDPOINT      http://172.17.0.1:4318
   OK    otel overrides            none set
+  SKIP  trace functions           LOGHUB_TRACE_FUNCTIONS not set
   OK    opentelemetry-instrument  /usr/local/bin/opentelemetry-instrument
   OK    otel packages             python3 imports opentelemetry.instrumentation
   OK    collector                 172.17.0.1:4318 reachable

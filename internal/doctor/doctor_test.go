@@ -132,7 +132,7 @@ func TestPythonOK(t *testing.T) {
 		Dial: dialOK(&dialed),
 	})
 	for _, r := range rs {
-		if r.Status != OK {
+		if r.Status != OK && !(r.Name == "trace functions" && r.Status == Skip) {
 			t.Errorf("%s: %s %s", r.Name, r.Status, r.Detail)
 		}
 	}
@@ -214,6 +214,38 @@ func TestPythonOverrides(t *testing.T) {
 				t.Errorf("failed = %d, want 0", n)
 			}
 		})
+	}
+}
+
+func TestPythonTraceFunctions(t *testing.T) {
+	for _, tc := range []struct {
+		env    string
+		status Status
+		detail string
+	}{
+		{"", Skip, "LOGHUB_TRACE_FUNCTIONS not set"},
+		{"  ,  ", Skip, "not set"},
+		{"app.billing:run_invoices, app.export:Exporter.build\tjobs:sync", OK, "3 entries"},
+		{"app:run,nocolon, app:, :f, a b:c.d, app.x:Y..z", Warn, `5 of 7 entries malformed (want module:function or module:Class.method): "nocolon", "app:", ":f", "a", "app.x:Y..z"`},
+		{"équipe:tâche", OK, "1 entries"},
+	} {
+		rs := Python(context.Background(), Options{
+			Runner:  &hostexec.Fake{Handlers: map[string]hostexec.Handler{"opentelemetry-instrument": hostexec.Out(""), "python3": hostexec.Out("")}},
+			Environ: []string{"LOGHUB_SERVICE_NAME=api", "LOGHUB_ENVIRONMENT=prod", "LOGHUB_OTLP_ENDPOINT=http://alloy", "LOGHUB_TRACE_FUNCTIONS=" + tc.env},
+			Dial:    dialOK(new([]string)),
+		})
+		var r Result
+		for _, x := range rs {
+			if x.Name == "trace functions" {
+				r = x
+			}
+		}
+		if r.Status != tc.status || !strings.Contains(r.Detail, tc.detail) {
+			t.Errorf("%q: %s %q, want %s %q", tc.env, r.Status, r.Detail, tc.status, tc.detail)
+		}
+		if n := Print(&bytes.Buffer{}, rs); n != 0 {
+			t.Errorf("%q: failed = %d, want 0", tc.env, n)
+		}
 	}
 }
 

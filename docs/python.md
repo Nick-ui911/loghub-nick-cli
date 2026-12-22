@@ -60,6 +60,67 @@ It was also install-tested on `python:3.11-slim`.
 
 Each name stands for `opentelemetry-instrumentation-<name>`.
 
+### Libraries and functions without instrumentation
+
+`loghub install python` also installs LogHub's own small package, `loghub-instrumentation`.
+Its source is compiled into the `loghub` binary and installed as a wheel, so it needs no
+PyPI access of its own and depends only on `opentelemetry-api`,
+`opentelemetry-instrumentation` and `wrapt`, which are already there. `opentelemetry-instrument`
+loads it like any other instrumentor. It patches a library only once the app imports it,
+and any error while patching logs one warning on the `loghub.instrumentation` logger and
+leaves the original code in place. To turn it off, set
+`OTEL_PYTHON_DISABLED_INSTRUMENTATIONS=loghub`.
+
+**APScheduler 3.x** (tested with 3.10.4 and 3.11.4). Each job run is one span, created in
+the thread or event loop that runs the job, so the job's own calls become its children:
+
+- name `job <job id>`, kind INTERNAL, and no parent: every run is its own trace
+- attributes `job.id`, `job.name`, `job.func` (the function reference) and
+  `job.scheduled_run_time`
+- a job that raises gets status ERROR and the recorded exception
+- patched: `run_job` and `run_coroutine_job` as imported by the `pool`, `asyncio`, `debug`,
+  `gevent`, `tornado` and `twisted` executors
+- APScheduler 4.x is not supported. LogHub logs one warning and leaves it alone.
+
+**clickhouse-connect** (tested with 0.7.0 and 1.14.0, sync client; the native async client of
+1.x is wrapped the same way but not tested). Each public
+client call (`query`, `command`, `insert` and the `_df`, `_np`, `_arrow`, `raw_` and
+`_stream` variants) is one span. A call that runs another one inside it, such as
+`query_df` calling `query`, still gives a single span:
+
+- name `clickhouse.<method>`, kind CLIENT
+- attributes `db.system=clickhouse`, `db.name`, `server.address`, `server.port` and
+  `db.statement`: the SQL text, cut to 2000 characters, or `INSERT INTO <table>` for inserts
+- a failing call gets status ERROR and the recorded exception
+- the urllib3 HTTP request appears as the span's child
+- `db.statement` contains the SQL exactly as written. Values passed as query parameters
+  are not in it, but literal values written into the SQL are.
+- for `_stream` methods the span covers starting the query, not reading the stream
+
+**`LOGHUB_TRACE_FUNCTIONS`** covers anything else, with no code change. List the
+functions as `module:function` or `module:Class.method`, separated by commas or spaces:
+
+```sh
+LOGHUB_TRACE_FUNCTIONS=app.billing:run_invoices, app.export:Exporter.build
+```
+
+- span name `<module>.<qualname>`, kind INTERNAL, attributes `code.namespace` and
+  `code.function`
+- plain functions, methods, static methods, class methods and `async def` functions work.
+  Generators are skipped with a warning.
+- an exception is recorded, the span gets status ERROR, and the exception is re-raised
+  unchanged
+- each function is wrapped right after its module is imported, so a later
+  `from app.billing import run_invoices` gets the traced version
+- a malformed entry, a module that doesn't exist or a missing name logs one warning, and
+  the app starts normally. `loghub doctor python` checks the syntax.
+- **limits:** a reference the module stores while it is being imported, for example in a
+  dict or a registry, keeps the original function. Spans record the name and timing, not
+  the arguments.
+
+Service code is needed only for business attributes, such as an `order_id` on a span,
+which no tool can work out on its own.
+
 ### What it runs
 
 The commands run in this order. `<py>` is the interpreter chosen above. Each `-c` snippet
@@ -70,8 +131,8 @@ starts with a `# loghub:<name>` tag line.
 2. `<py> -m pip --version`
 3. `<py> -m pip install --no-input --disable-pip-version-check <core pins>`
 4. `<py> -c '# loghub:bootstrap …'` runs `opentelemetry-bootstrap -a requirements` in-process.
-5. `<py> -m pip install --no-input --disable-pip-version-check <approved candidates>`.
-   This step is skipped when no candidate is approved.
+5. `<py> -m pip install --no-input --disable-pip-version-check <approved candidates> <loghub-instrumentation wheel>`.
+   The wheel is written to a temp dir from the source inside the binary.
 6. `<py> -m pip check`. Any conflict fails the install, and the conflicting packages are
    printed.
 7. `<py> -c '# loghub:verify …'` checks that `<scripts dir>/opentelemetry-instrument`

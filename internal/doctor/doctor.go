@@ -9,8 +9,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/Nick-ui911/loghub-nick-cli/internal/hostexec"
 	"github.com/Nick-ui911/loghub-nick-cli/internal/python"
@@ -101,7 +104,7 @@ func Python(ctx context.Context, o Options) []Result {
 			rs = append(rs, Result{k, OK, v})
 		}
 	}
-	rs = append(rs, o.otelOverrides())
+	rs = append(rs, o.otelOverrides(), o.traceFunctions())
 
 	if p, err := o.Runner.LookPath("opentelemetry-instrument"); err != nil {
 		rs = append(rs, Result{"opentelemetry-instrument", Fail, "not on PATH; run 'loghub install python'"})
@@ -157,6 +160,28 @@ func (o Options) otelOverrides() Result {
 		return Result{"otel overrides", OK, "none set"}
 	}
 	return Result{"otel overrides", Warn, strings.Join(found, ", ") + " take precedence over LogHub's settings"}
+}
+
+// traceEntry is the LOGHUB_TRACE_FUNCTIONS entry syntax: module:qualname, dotted identifiers.
+var traceEntry = regexp.MustCompile(`^[\p{L}_][\p{L}\p{N}_]*(\.[\p{L}_][\p{L}\p{N}_]*)*:[\p{L}_][\p{L}\p{N}_]*(\.[\p{L}_][\p{L}\p{N}_]*)*$`)
+
+// traceFunctions checks LOGHUB_TRACE_FUNCTIONS syntax only; it imports nothing.
+func (o Options) traceFunctions() Result {
+	const name = "trace functions"
+	entries := strings.FieldsFunc(o.getenv(python.EnvTraceFunctions), func(r rune) bool { return r == ',' || unicode.IsSpace(r) })
+	if len(entries) == 0 {
+		return Result{name, Skip, python.EnvTraceFunctions + " not set"}
+	}
+	var bad []string
+	for _, e := range entries {
+		if !traceEntry.MatchString(e) {
+			bad = append(bad, strconv.Quote(e))
+		}
+	}
+	if len(bad) > 0 {
+		return Result{name, Warn, fmt.Sprintf("%d of %d entries malformed (want module:function or module:Class.method): %s", len(bad), len(entries), strings.Join(bad, ", "))}
+	}
+	return Result{name, OK, fmt.Sprintf("%d entries", len(entries))}
 }
 
 // Print writes one line per result and returns how many failed.

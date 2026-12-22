@@ -7,7 +7,9 @@
 #  3. builds a disposable Flask/gunicorn image whose entrypoint is `loghub run python -- gunicorn ...`
 #  4. starts it with --network none: it must boot and serve while offline
 #  5. starts it next to a fake OTLP/HTTP receiver: the receiver must get POST /v1/traces
-#     (/v1/metrics is reported, not required)
+#     (/v1/metrics is reported, not required) carrying
+#     the Flask request span "GET /", plus LogHub's own spans: the APScheduler job
+#     "job heartbeat" and the LOGHUB_TRACE_FUNCTIONS entry "app.tick"
 # Everything it creates (containers, network, image, temp dir) is removed on exit.
 set -uo pipefail # no -e: every check runs and lands in the summary
 export MSYS_NO_PATHCONV=1 # Git Bash: do not rewrite container paths
@@ -63,7 +65,7 @@ http_get() {
 
 dump() { echo "---- logs of $1:" >&2; docker logs --tail 40 "$1" >&2 2>&1; }
 
-app_env=(-e LOGHUB_SERVICE_NAME=smoke-app -e LOGHUB_ENVIRONMENT=smoke
+app_env=(-e LOGHUB_SERVICE_NAME=smoke-app -e LOGHUB_ENVIRONMENT=smoke -e LOGHUB_TRACE_FUNCTIONS=app:tick
   --label loghub.service=smoke-app --label loghub.environment=smoke)
 
 # 1-2. Binaries and `version` on both architectures.
@@ -114,6 +116,9 @@ if wait_log "$app" 'Booting worker' 60; then
     dump "$app"
     dump "$recv"
   fi
+  for span in "GET /" "job heartbeat" "app.tick"; do
+    if wait_log "$recv" "SPAN $span" 15; then pass "receiver got span \"$span\""; else fail "receiver got span \"$span\""; fi
+  done
   if wait_log "$recv" 'OTLP POST /v1/metrics' 15; then info "receiver got POST /v1/metrics"; else info "no POST /v1/metrics within 15s"; fi
   info "receiver paths: $(docker logs "$recv" 2>&1 | awk '/^OTLP/ {print $3}' | sort | uniq -c | tr -s ' \n' ' ')"
 else
