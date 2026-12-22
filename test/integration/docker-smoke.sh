@@ -74,7 +74,7 @@ for arch in amd64 arm64; do
     finish
   fi
   pass "build linux/$arch"
-  out="$(docker run --rm --platform "linux/$arch" -v "$(host_path "$PWD/dist"):/dist:ro" "$base" "/dist/loghub-linux-$arch" version 2>&1)"
+  out="$(docker run --rm --quiet --platform "linux/$arch" -v "$(host_path "$PWD/dist"):/dist:ro" "$base" "/dist/loghub-linux-$arch" version 2>&1)"
   if [ "$out" = "loghub $version (linux/$arch)" ]; then pass "version on linux/$arch: $out"; else fail "version on linux/$arch: got '$out'"; fi
 done
 
