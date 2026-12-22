@@ -185,8 +185,8 @@ func TestInstallWarnsWhenLauncherNotOnPath(t *testing.T) {
 }
 
 func TestSelectInstrumentors(t *testing.T) {
-	sel, skip := selectInstrumentors("# comment\n\nopentelemetry_instrumentation_Redis==0.67b1\nopentelemetry-instrumentation-redis==0.67b1\nopentelemetry-instrumentation-tortoiseorm>=0.1\n")
-	if !reflect.DeepEqual(sel, []Package{{"opentelemetry-instrumentation-redis", ContribVersion}}) {
+	sel, skip := selectInstrumentors("# comment\n\nopentelemetry_instrumentation_Redis==0.67b1\nopentelemetry-instrumentation-redis==0.67b1\nopentelemetry-instrumentation-tortoiseorm>=0.1\nopentelemetry-instrumentation-threading==0.67b1\n")
+	if !reflect.DeepEqual(sel, []Package{{"opentelemetry-instrumentation-redis", ContribVersion}, {"opentelemetry-instrumentation-threading", ContribVersion}}) {
 		t.Errorf("selected %v", sel)
 	}
 	if !reflect.DeepEqual(skip, []string{"opentelemetry-instrumentation-tortoiseorm: not on the LogHub approved list"}) {

@@ -166,6 +166,57 @@ func TestPythonFailures(t *testing.T) {
 	}
 }
 
+func TestPythonOverrides(t *testing.T) {
+	base := []string{"LOGHUB_SERVICE_NAME=api", "LOGHUB_ENVIRONMENT=prod", "LOGHUB_OTLP_ENDPOINT=http://alloy"}
+	for _, tc := range []struct {
+		name   string
+		env    []string
+		status Status
+		detail []string
+	}{
+		{"none set", nil, OK, []string{"none set"}},
+		{"sdk enabled", []string{"OTEL_SDK_DISABLED=false"}, OK, []string{"none set"}},
+		{"empty is unset", []string{"OTEL_CONFIG_FILE="}, OK, []string{"none set"}},
+		{"one", []string{"OTEL_CONFIG_FILE=/x.yaml"}, Warn, []string{`OTEL_CONFIG_FILE="/x.yaml"`}},
+		{"several", []string{
+			"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://other:4318", "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://m:4318",
+			"OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=grpc", "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL=grpc", "OTEL_SDK_DISABLED=TRUE",
+		}, Warn, []string{
+			`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="http://other:4318"`, `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT="http://m:4318"`,
+			`OTEL_EXPORTER_OTLP_TRACES_PROTOCOL="grpc"`, `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL="grpc"`, `OTEL_SDK_DISABLED="TRUE"`,
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var dialed []string
+			rs := Python(context.Background(), Options{
+				Runner: &hostexec.Fake{Handlers: map[string]hostexec.Handler{
+					"opentelemetry-instrument": hostexec.Out(""), "python3": hostexec.Out(""),
+				}},
+				Environ: append(append([]string(nil), base...), tc.env...),
+				Dial:    dialOK(&dialed),
+			})
+			var r Result
+			for _, x := range rs {
+				if x.Name == "otel overrides" {
+					r = x
+				}
+			}
+			if r.Status != tc.status {
+				t.Fatalf("status %s, want %s: %q", r.Status, tc.status, r.Detail)
+			}
+			for _, d := range tc.detail {
+				if !strings.Contains(r.Detail, d) {
+					t.Errorf("detail %q lacks %q", r.Detail, d)
+				}
+			}
+			// A WARN never fails doctor: every other check here is OK.
+			if n := Print(&bytes.Buffer{}, rs); n != 0 {
+				t.Errorf("failed = %d, want 0", n)
+			}
+		})
+	}
+}
+
 func TestEndpointAddr(t *testing.T) {
 	for in, want := range map[string]string{
 		"http://alloy":              "alloy:4318",

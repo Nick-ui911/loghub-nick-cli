@@ -40,7 +40,7 @@ var corePackages = []Package{
 
 // approved lists the instrumentors LogHub installs when bootstrap detects their
 // library, all at ContribVersion. Each was install-tested together with the core
-// pins on python:3.12-slim (pip check clean).
+// pins on python:3.12-slim (pip check clean); threading also on python:3.11-slim.
 var approved = map[string]bool{
 	// web frameworks / servers
 	"opentelemetry-instrumentation-flask":     true,
@@ -67,6 +67,8 @@ var approved = map[string]bool{
 	"opentelemetry-instrumentation-celery":   true,
 	"opentelemetry-instrumentation-grpc":     true,
 	"opentelemetry-instrumentation-logging":  true,
+	// carries trace context into threads and thread pools; adds no spans
+	"opentelemetry-instrumentation-threading": true,
 }
 
 // Python snippets run with `<python> -c`. The first line tags each one so test

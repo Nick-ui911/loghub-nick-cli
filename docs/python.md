@@ -51,7 +51,12 @@ reported as skipped. The whole list was installed together with the core pins on
 - Web frameworks and servers: `flask`, `django`, `fastapi`, `starlette`, `asgi`, `wsgi`
 - HTTP clients: `requests`, `urllib`, `urllib3`, `httpx`, `aiohttp-client`
 - Databases and caches: `sqlalchemy`, `psycopg2`, `psycopg`, `pymysql`, `pymongo`, `redis`
-- Other: `botocore`, `celery`, `grpc`, `logging`
+- Other: `botocore`, `celery`, `grpc`, `logging`, `threading`
+
+`threading` carries trace context into threads and thread pools; it adds no spans. Without
+it, spans created in `threading.Thread` or `concurrent.futures.ThreadPoolExecutor` workers
+(for example botocore or requests calls) start new traces instead of joining the request's.
+It was also install-tested on `python:3.11-slim`.
 
 Each name stands for `opentelemetry-instrumentation-<name>`.
 
@@ -106,7 +111,12 @@ an `http://` or `https://` URL with a host. The Docker labels `loghub.service` a
   Alloy → Loki.
 - **Unchanged variables:** signal-specific settings such as
   `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` are passed through as-is. If you set one, it takes
-  precedence in the SDK.
+  precedence in the SDK. So do `OTEL_CONFIG_FILE` (a declarative config file, which replaces
+  the `OTEL_*` environment settings entirely) and `OTEL_SDK_DISABLED=true` (which turns
+  OpenTelemetry off). `loghub doctor python` reports a WARN naming each of these that is set:
+  `OTEL_CONFIG_FILE`, `OTEL_EXPORTER_OTLP_{TRACES,METRICS}_ENDPOINT`,
+  `OTEL_EXPORTER_OTLP_{TRACES,METRICS}_PROTOCOL` and `OTEL_SDK_DISABLED=true`. A WARN does not
+  change doctor's exit code; only a FAIL does.
 
 ### OTLP endpoint
 
@@ -144,6 +154,20 @@ image whose build did not run `loghub install python`.
 wrapper in turn replaces itself with the app. The app therefore keeps the PID that Docker
 started (PID 1 in the container), gets `SIGTERM` from `docker stop` directly, and its exit
 status is the container's exit status.
+
+This only holds if nothing sits in between. In a Dockerfile, use JSON (exec) form. If the
+command needs environment variables, run it through `sh -c` in JSON form and start it with
+`exec`:
+
+```dockerfile
+CMD ["sh", "-c", "exec loghub run python -- gunicorn app:app --workers ${WORKERS:-2}"]
+```
+
+`sh` expands the variable and then replaces itself, so Gunicorn ends up as PID 1. Shell form
+(`CMD sh -c '...'` or `CMD gunicorn ...` without brackets) does not work: Docker wraps it in
+another `/bin/sh -c`, that shell stays PID 1, and `SIGTERM` from `docker stop` never reaches
+Gunicorn. The same goes for entrypoint scripts: the last line must be
+`exec loghub run python -- ...`.
 
 If LogHub cannot start the command, it exits with the usual shell codes:
 

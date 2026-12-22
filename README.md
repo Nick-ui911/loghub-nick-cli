@@ -155,6 +155,8 @@ can't reach PyPI can `COPY` the release binary to `/usr/local/bin/loghub` instea
 `loghub install python` needs network access at build time. It pins OpenTelemetry
 **1.46.1 / 0.67b1**, installs only the approved instrumentors that bootstrap recommends
 for the installed libraries, runs `pip check`, and prints what it selected and skipped.
+The approved list is in [docs/python.md](docs/python.md#approved-instrumentors). It includes
+`threading`, which carries trace context into threads and thread pools and adds no spans.
 Startup needs no network.
 
 ## Configure and start (deploy)
@@ -203,6 +205,12 @@ docker run -d --name my-api \
 In a Dockerfile, use exec form so Gunicorn stays PID 1 and receives `SIGTERM`:
 `CMD ["loghub","run","python","--","gunicorn","myapp.wsgi:application","--bind","0.0.0.0:8000","--workers","4","--timeout","120","--access-logfile","-"]`.
 
+If the command needs environment variables, keep JSON form and start the shell command with
+`exec`, so `sh` expands the variable and then replaces itself:
+`CMD ["sh", "-c", "exec loghub run python -- gunicorn app:app --workers ${WORKERS:-2}"]`.
+Shell form (`CMD sh -c '...'`) leaves `/bin/sh` as PID 1, and `SIGTERM` never reaches
+Gunicorn. In an entrypoint script, the last line must be `exec loghub run python -- ...`.
+
 - **Existing launcher:** if the command already starts with `opentelemetry-instrument`,
   loghub does not wrap it a second time.
 - **Escape hatch:** `LOGHUB_DISABLED=true` starts the app untouched.
@@ -224,7 +232,21 @@ Send some traffic to the service, then check (using the example names):
 Also check:
 
 - `sudo loghub doctor` on the host and `docker exec my-api loghub doctor python`
-  in the container. All checks should be OK.
+  in the container. All checks should be OK:
+
+  ```text
+  OK    LOGHUB_SERVICE_NAME       my-api
+  OK    LOGHUB_ENVIRONMENT        staging
+  OK    LOGHUB_OTLP_ENDPOINT      http://172.17.0.1:4318
+  OK    otel overrides            none set
+  OK    opentelemetry-instrument  /usr/local/bin/opentelemetry-instrument
+  OK    otel packages             python3 imports opentelemetry.instrumentation
+  OK    collector                 172.17.0.1:4318 reachable
+  ```
+
+  `otel overrides` is a WARN when a variable that wins over LogHub's settings is set, such as
+  `OTEL_CONFIG_FILE` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`. See
+  [docs/python.md](docs/python.md). A WARN does not change the exit code.
 - The env and labels match: the `service_name`/`environment` labels in Loki and Pyroscope
   equal the trace resource attributes.
 - `docker stop my-api` exits cleanly within the stop timeout, and the container's

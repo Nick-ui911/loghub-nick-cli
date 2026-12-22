@@ -101,6 +101,7 @@ func Python(ctx context.Context, o Options) []Result {
 			rs = append(rs, Result{k, OK, v})
 		}
 	}
+	rs = append(rs, o.otelOverrides())
 
 	if p, err := o.Runner.LookPath("opentelemetry-instrument"); err != nil {
 		rs = append(rs, Result{"opentelemetry-instrument", Fail, "not on PATH; run 'loghub install python'"})
@@ -130,6 +131,32 @@ func Python(ctx context.Context, o Options) []Result {
 		return append(rs, Result{"collector", Fail, err.Error()})
 	}
 	return append(rs, Result{"collector", OK, addr + " reachable"})
+}
+
+// overrideVars win over what `loghub run python` sets, without any message from
+// the SDK. OTEL_CONFIG_FILE replaces env-based config entirely.
+var overrideVars = []string{
+	"OTEL_CONFIG_FILE",
+	"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+	"OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+	"OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
+	"OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
+	"OTEL_SDK_DISABLED", // only "true" (any case) disables the SDK
+}
+
+func (o Options) otelOverrides() Result {
+	var found []string
+	for _, k := range overrideVars {
+		v := o.getenv(k)
+		if v == "" || (k == "OTEL_SDK_DISABLED" && !strings.EqualFold(strings.TrimSpace(v), "true")) {
+			continue
+		}
+		found = append(found, fmt.Sprintf("%s=%q", k, v))
+	}
+	if len(found) == 0 {
+		return Result{"otel overrides", OK, "none set"}
+	}
+	return Result{"otel overrides", Warn, strings.Join(found, ", ") + " take precedence over LogHub's settings"}
 }
 
 // Print writes one line per result and returns how many failed.
