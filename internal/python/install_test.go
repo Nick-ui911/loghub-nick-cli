@@ -17,7 +17,7 @@ const fakeBootstrap = `opentelemetry-instrumentation-asyncio==0.67b1
 opentelemetry-instrumentation-logging==0.67b1
 opentelemetry-instrumentation-wsgi==0.67b1
 opentelemetry-instrumentation-flask==0.67b1
-opentelemetry-instrumentation-jinja2==0.67b1
+opentelemetry-instrumentation-click==0.67b1
 opentelemetry-instrumentation-requests==0.67b1
 `
 
@@ -101,7 +101,7 @@ func TestInstallSuccess(t *testing.T) {
 	}
 	wantSkipped := []string{
 		"opentelemetry-instrumentation-asyncio: not on the LogHub approved list",
-		"opentelemetry-instrumentation-jinja2: not on the LogHub approved list",
+		"opentelemetry-instrumentation-click: not on the LogHub approved list",
 	}
 	if !reflect.DeepEqual(res.Skipped, wantSkipped) {
 		t.Errorf("skipped: %q", res.Skipped)
@@ -214,11 +214,11 @@ func TestInstallWarnsWhenLauncherNotOnPath(t *testing.T) {
 }
 
 func TestSelectInstrumentors(t *testing.T) {
-	sel, skip := selectInstrumentors("# comment\n\nopentelemetry_instrumentation_Redis==0.67b1\nopentelemetry-instrumentation-redis==0.67b1\nopentelemetry-instrumentation-tortoiseorm>=0.1\nopentelemetry-instrumentation-threading==0.67b1\n")
+	sel, skip := selectInstrumentors("# comment\n\nopentelemetry_instrumentation_Redis==0.67b1\nopentelemetry-instrumentation-redis==0.67b1\nopentelemetry-instrumentation-structlog>=0.1\nopentelemetry-instrumentation-threading==0.67b1\n")
 	if !reflect.DeepEqual(sel, []Package{{"opentelemetry-instrumentation-redis", ContribVersion}, {"opentelemetry-instrumentation-threading", ContribVersion}}) {
 		t.Errorf("selected %v", sel)
 	}
-	if !reflect.DeepEqual(skip, []string{"opentelemetry-instrumentation-tortoiseorm: not on the LogHub approved list"}) {
+	if !reflect.DeepEqual(skip, []string{"opentelemetry-instrumentation-structlog: not on the LogHub approved list"}) {
 		t.Errorf("skipped %q", skip)
 	}
 }

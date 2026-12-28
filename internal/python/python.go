@@ -69,6 +69,42 @@ var approved = map[string]bool{
 	"opentelemetry-instrumentation-logging":  true,
 	// carries trace context into threads and thread pools; adds no spans
 	"opentelemetry-instrumentation-threading": true,
+
+	// Added after a load test with their libraries on python:3.11-slim and 3.12-slim.
+	// web servers
+	"opentelemetry-instrumentation-tornado":        true,
+	"opentelemetry-instrumentation-falcon":         true,
+	"opentelemetry-instrumentation-pyramid":        true,
+	"opentelemetry-instrumentation-aiohttp-server": true,
+	// messaging
+	"opentelemetry-instrumentation-kafka-python":    true,
+	"opentelemetry-instrumentation-confluent-kafka": true,
+	"opentelemetry-instrumentation-aiokafka":        true,
+	"opentelemetry-instrumentation-pika":            true,
+	"opentelemetry-instrumentation-aio-pika":        true,
+	"opentelemetry-instrumentation-boto3sqs":        true,
+	// databases / caches
+	"opentelemetry-instrumentation-asyncpg":     true,
+	"opentelemetry-instrumentation-aiopg":       true,
+	"opentelemetry-instrumentation-mysql":       true,
+	"opentelemetry-instrumentation-mysqlclient": true,
+	"opentelemetry-instrumentation-pymssql":     true,
+	"opentelemetry-instrumentation-cassandra":   true,
+	"opentelemetry-instrumentation-tortoiseorm": true,
+	"opentelemetry-instrumentation-sqlite3":     true,
+	"opentelemetry-instrumentation-dbapi":       true,
+	"opentelemetry-instrumentation-pymemcache":  true,
+	// templates
+	"opentelemetry-instrumentation-jinja2": true,
+	// Deliberately not approved:
+	//  click, asyncclick: `celery worker` is not on their server skip list, so the whole
+	//    worker would become one span with every task inside it
+	//  structlog, exceptions: emit OpenTelemetry log records, and LogHub turns OTLP logs off
+	//  asyncio: traces nothing unless OTEL_PYTHON_ASYNCIO_* lists coroutines
+	//  system-metrics: repeats the host metrics Alloy collects, once per worker process
+	//  openai-v2, vertexai: released on their own version line, not ContribVersion
+	//  remoulade: its newest release (7.2.1) fails on `import remoulade` under Python 3.12,
+	//    and an instrumentor that raises at startup stops the ones after it from loading
 }
 
 // Python snippets run with `<python> -c`. The first line tags each one so test

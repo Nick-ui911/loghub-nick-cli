@@ -48,9 +48,14 @@ environment. LogHub installs only the candidates on this list. Every other candi
 reported as skipped. The whole list was installed together with the core pins on
 `python:3.12-slim`, and `pip check` reported no problems.
 
-- Web frameworks and servers: `flask`, `django`, `fastapi`, `starlette`, `asgi`, `wsgi`
+- Web frameworks and servers: `flask`, `django`, `fastapi`, `starlette`, `asgi`, `wsgi`,
+  `tornado`, `falcon`, `pyramid`, `aiohttp-server`
 - HTTP clients: `requests`, `urllib`, `urllib3`, `httpx`, `aiohttp-client`
-- Databases and caches: `sqlalchemy`, `psycopg2`, `psycopg`, `pymysql`, `pymongo`, `redis`
+- Databases and caches: `sqlalchemy`, `psycopg2`, `psycopg`, `pymysql`, `pymongo`, `redis`,
+  `asyncpg`, `aiopg`, `mysql`, `mysqlclient`, `pymssql`, `cassandra`, `tortoiseorm`, `sqlite3`,
+  `dbapi`, `pymemcache`
+- Messaging: `kafka-python`, `confluent-kafka`, `aiokafka`, `pika`, `aio-pika`, `boto3sqs`
+- Templates: `jinja2`
 - Other: `botocore`, `celery`, `grpc`, `logging`, `threading`
 
 `threading` carries trace context into threads and thread pools; it adds no spans. Without
@@ -58,7 +63,25 @@ it, spans created in `threading.Thread` or `concurrent.futures.ThreadPoolExecuto
 (for example botocore or requests calls) start new traces instead of joining the request's.
 It was also install-tested on `python:3.11-slim`.
 
+The names added after the first list (from `tornado` on in each group, plus messaging and
+templates) were tested on `python:3.11-slim` and `python:3.12-slim` with their libraries
+installed at the versions bootstrap expects. `loghub install python` selected all of them,
+`pip check` reported no problems, every one loaded under `opentelemetry-instrument`, and a
+SQLite query produced a span.
+
 Each name stands for `opentelemetry-instrumentation-<name>`.
+
+Deliberately not approved:
+
+- `click`, `asyncclick`: they skip only `flask run` and `uvicorn`, so `celery worker` would
+  become one span with every task inside it.
+- `structlog`, `exceptions`: they emit OpenTelemetry log records, and LogHub turns OTLP logs off
+  (logs reach Loki from container output).
+- `asyncio`: traces nothing unless `OTEL_PYTHON_ASYNCIO_*` variables list coroutines.
+- `system-metrics`: repeats the host metrics Alloy already collects, once per worker process.
+- `openai-v2`, `vertexai`: released on their own version line, not 0.67b1.
+- `remoulade`: its newest release (7.2.1) fails on `import remoulade` under Python 3.12, and an
+  instrumentor that raises at startup stops the ones after it from loading.
 
 ### Libraries and functions without instrumentation
 
