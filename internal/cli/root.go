@@ -57,6 +57,13 @@ type usageError struct{ error }
 
 // Run executes args against the command tree and returns the exit code.
 func Run(version string, args []string, d Deps) int {
+	// Flag defaults and commands read d.Environ, so the config file goes in first.
+	env, err := withConfig(d.Environ)
+	if err != nil {
+		fmt.Fprintln(d.Stderr, "Error:", err)
+		return 1
+	}
+	d.Environ = env
 	// Cobra's own errors (unknown command, bad flag, wrong args) all happen
 	// before PersistentPreRun, so anything failing earlier is a usage error.
 	started := false
@@ -91,7 +98,11 @@ On the host, Grafana Alloy ships container logs to Loki, host and app metrics
 to Prometheus (remote-write), app traces from its OTLP receiver (4317 gRPC /
 4318 HTTP) to Tempo, and eBPF profiles to Pyroscope. In the app container,
 'loghub run python' launches the app with OpenTelemetry, exporting OTLP
-http/protobuf to $LOGHUB_OTLP_ENDPOINT.`,
+http/protobuf to $LOGHUB_OTLP_ENDPOINT.
+
+Settings come from LOGHUB_* environment variables, or from loghub.toml in the
+current directory ($LOGHUB_CONFIG to name another file). A variable that is
+set wins over the file.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}

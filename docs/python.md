@@ -171,7 +171,8 @@ not on `PATH`. In that case, add the venv's `bin` to `PATH` in the runtime image
 ### Environment mapping
 
 Required: `LOGHUB_SERVICE_NAME`, `LOGHUB_ENVIRONMENT` and `LOGHUB_OTLP_ENDPOINT`. Each must
-be set and not empty. If any are missing, one error names all of them. The endpoint must be
+be set and not empty. They can also come from `loghub.toml` (`service_name`, `environment`,
+`otlp_endpoint`); see [loghub-toml.md](loghub-toml.md). If any are missing, one error names all of them. The endpoint must be
 an `http://` or `https://` URL with a host. The Docker labels `loghub.service` and
 `loghub.environment` carry the same values.
 

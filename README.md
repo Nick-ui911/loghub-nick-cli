@@ -194,6 +194,18 @@ host Alloy on port **4318**. Give the base URL only; the SDK appends `/v1/traces
 `--add-host=host.docker.internal:host-gateway`. Check from inside the container with
 `loghub doctor python`.
 
+**Settings file:** instead of environment variables, the settings can live in a
+`loghub.toml` file in the container's working directory (or the path in `LOGHUB_CONFIG`).
+An environment variable that is set wins over the file. Keys, examples and rules:
+[docs/loghub-toml.md](docs/loghub-toml.md).
+
+```toml
+service_name  = "my-api"
+environment   = "staging"
+otlp_endpoint = "http://172.17.0.1:4318"
+trace_functions = ["myapp.jobs:sync_orders"]
+```
+
 **Consistent naming:** set the Docker labels to the same values. Alloy turns them into the
 `service_name` and `environment` labels on logs and profiles, so they match the trace and
 metric resource.

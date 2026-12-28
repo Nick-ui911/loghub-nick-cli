@@ -1,0 +1,7 @@
+# Read by `loghub run python` from the WORKDIR. docker-smoke.sh passes only
+# LOGHUB_OTLP_ENDPOINT with -e; everything else comes from this file.
+service_name = "smoke-app"
+environment  = "smoke"
+trace_functions = [
+  "app:tick",
+]

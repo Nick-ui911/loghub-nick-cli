@@ -9,7 +9,7 @@
 #  5. starts it next to a fake OTLP/HTTP receiver: the receiver must get POST /v1/traces
 #     (/v1/metrics is reported, not required) carrying
 #     the Flask request span "GET /", plus LogHub's own spans: the APScheduler job
-#     "job heartbeat" and the LOGHUB_TRACE_FUNCTIONS entry "app.tick"
+#     "job heartbeat" and the loghub.toml trace_functions entry "app.tick"
 # Everything it creates (containers, network, image, temp dir) is removed on exit.
 set -uo pipefail # no -e: every check runs and lands in the summary
 export MSYS_NO_PATHCONV=1 # Git Bash: do not rewrite container paths
@@ -65,7 +65,8 @@ http_get() {
 
 dump() { echo "---- logs of $1:" >&2; docker logs --tail 40 "$1" >&2 2>&1; }
 
-app_env=(-e LOGHUB_SERVICE_NAME=smoke-app -e LOGHUB_ENVIRONMENT=smoke -e LOGHUB_TRACE_FUNCTIONS=app:tick
+# service name, environment and trace_functions come from the fixture's loghub.toml
+app_env=(
   --label loghub.service=smoke-app --label loghub.environment=smoke)
 
 # 1-2. Binaries and `version` on both architectures.

@@ -1,9 +1,5 @@
 # loghub.toml
 
-> **Status: planned, not built yet.** This page describes how `loghub.toml` will work. Today
-> LogHub reads its settings only from environment variables. The TOML library is already added
-> to `go.mod`; the code that reads the file is not written yet.
-
 ## What it is
 
 `loghub.toml` is one optional file that holds all LogHub settings for a service, the way
@@ -72,6 +68,9 @@ package name: `kafka-python` is `kafka`, `boto3sqs` is `boto3`.
 
 ## How LogHub finds and uses the file
 
+Every `loghub` command reads the file first, so `run python`, `install python`, `install`
+and `doctor` all see its settings.
+
 ```
 loghub run python -- gunicorn app:app
         │
@@ -91,10 +90,20 @@ loghub run python -- gunicorn app:app
 - **No file in the current folder:** fine, LogHub uses environment variables only.
 - **`LOGHUB_CONFIG` names a file that does not exist:** error. You asked for that file, so a
   missing one is a mistake, not a default.
+- **Any error in the file** (unknown key, wrong type, broken syntax) stops every command
+  with exit code 1 before it does anything:
+
+  ```
+  Error: config loghub.toml: unknown setting servce_name
+  ```
+
+`loghub doctor python` checks the values that came from the file, the same as values set as
+environment variables.
 
 ### Environment variables win
 
 When a setting is in both the file and an environment variable, the environment variable is used.
+A variable that is set but empty counts as not set, so the file's value is used.
 Keep the normal values in the file, and override one value per server when needed:
 
 ```yaml
@@ -131,7 +140,12 @@ folder.
 
 ## Behind the scenes: how LogHub reads TOML
 
-This part is for people working on LogHub's code.
+This part is for people working on LogHub's code. The loader is `internal/cli/config.go`.
+`Run()` calls it before any command, because flag defaults and commands read `Deps.Environ`.
+It decodes the file into a struct with the `BurntSushi/toml` library, rejects keys the struct
+does not have, and appends one `KEY=value` entry per setting whose variable is not already
+set. A set variable is never duplicated: with two copies, C programs (`getenv`) would read
+the first and Python the last.
 
 ### What TOML is
 
@@ -185,10 +199,12 @@ module github.com/Nick-ui911/loghub-nick-cli
 
 go 1.27.5
 
-require github.com/spf13/cobra v1.10.2
+require (
+	github.com/BurntSushi/toml v1.6.0
+	github.com/spf13/cobra v1.10.2
+)
 
 require (
-	github.com/BurntSushi/toml v1.6.0 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/spf13/pflag v1.0.9 // indirect
 )
@@ -198,8 +214,8 @@ require (
 |---|---|
 | `module ...` | This project's name. LogHub's packages import each other with it, for example `github.com/Nick-ui911/loghub-nick-cli/internal/python`. |
 | `go 1.27.5` | The Go version the project needs. `scripts/go.sh` uses the same version. |
-| `require github.com/spf13/cobra v1.10.2` | LogHub needs Cobra, version 1.10.2 exactly. Every build uses that version. |
-| `// indirect` | LogHub's own code does not import it directly. pflag and mousetrap come with Cobra. toml is marked indirect only until the `loghub.toml` code imports it; `go mod tidy` then moves it to the main list. |
+| `github.com/spf13/cobra v1.10.2` | LogHub needs Cobra, version 1.10.2 exactly. Every build uses that version. `github.com/BurntSushi/toml v1.6.0` is the library that reads `loghub.toml`. |
+| `// indirect` | LogHub's own code does not import it directly. pflag and mousetrap come with Cobra. When toml was first added it was marked indirect too, until `internal/cli/config.go` imported it and `go mod tidy` moved it to the first list. |
 
 Because the versions are exact, a laptop, GitHub CI and the release build all compile the same code.
 
