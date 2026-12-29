@@ -202,7 +202,8 @@ host Alloy on port **4318**. Give the base URL only; the SDK appends `/v1/traces
 
 **Settings file:** instead of environment variables, the settings can live in a
 `loghub.toml` file in the container's working directory (or the path in `LOGHUB_CONFIG`).
-An environment variable that is set wins over the file. Keys, examples and rules:
+An environment variable that is set wins over the file. Settings for `sudo loghub install`
+(the destination URLs) go under a `[host]` table in the same file. Keys, examples and rules:
 [docs/loghub-toml.md](docs/loghub-toml.md).
 
 ```toml

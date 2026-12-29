@@ -1,12 +1,14 @@
 package cli
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/Nick-ui911/loghub-nick-cli/internal/alloy"
 	"github.com/Nick-ui911/loghub-nick-cli/internal/python"
 )
 
@@ -30,6 +32,8 @@ trace_functions = [
 disabled_instrumentations = ["jinja2", "kafka"]
 disabled = true
 python = "/app/.venv/bin/python"
+
+[host]
 loki_url = "https://loki.example/push"
 prometheus_url = "https://prom.example/write"
 tempo_url = "https://tempo.example"
@@ -39,7 +43,7 @@ pyroscope_url = "https://pyro.example"
 func TestConfigAllSettings(t *testing.T) {
 	p := writeConfig(t, t.TempDir(), fullConfig)
 	in := []string{"PATH=/bin", ConfigEnv + "=" + p}
-	got, err := withConfig(in)
+	got, _, err := withConfig(in)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +69,7 @@ func TestConfigEnvWins(t *testing.T) {
 	p := writeConfig(t, t.TempDir(), "service_name = \"from-file\"\nenvironment = \"staging\"\n")
 	in := make([]string, 3, 10) // spare capacity: the caller's array must not be written
 	copy(in, []string{ConfigEnv + "=" + p, "LOGHUB_ENVIRONMENT=production", "LOGHUB_SERVICE_NAME="})
-	got, err := withConfig(in)
+	got, _, err := withConfig(in)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,11 +86,11 @@ func TestConfigDefaultFile(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
 	in := []string{"PATH=/bin"}
-	if got, err := withConfig(in); err != nil || !slices.Equal(got, in) {
+	if got, _, err := withConfig(in); err != nil || !slices.Equal(got, in) {
 		t.Fatalf("no file: got %q %v", got, err)
 	}
 	writeConfig(t, dir, `service_name = "api"`)
-	if got, err := withConfig(in); err != nil || !slices.Equal(got, append(slices.Clone(in), "LOGHUB_SERVICE_NAME=api")) {
+	if got, _, err := withConfig(in); err != nil || !slices.Equal(got, append(slices.Clone(in), "LOGHUB_SERVICE_NAME=api")) {
 		t.Fatalf("./loghub.toml: got %q %v", got, err)
 	}
 }
@@ -100,15 +104,17 @@ func TestConfigErrors(t *testing.T) {
 		{`trace_functions = "app:f"`, "trace_functions"},
 		{`disabled = "yes"`, "disabled"},
 		{`service_name = "api`, "line 1"},
+		{`loki_url = "https://loki.example"`, "unknown setting loki_url"}, // belongs under [host]
+		{`host = "x"`, "host"},
 	} {
 		p := writeConfig(t, dir, tc.body)
-		_, err := withConfig([]string{ConfigEnv + "=" + p})
+		_, _, err := withConfig([]string{ConfigEnv + "=" + p})
 		if err == nil || !strings.HasPrefix(err.Error(), "config "+p+": ") || !strings.Contains(err.Error(), tc.msg) {
 			t.Errorf("%q: got %v, want %q", tc.body, err, tc.msg)
 		}
 	}
 	missing := filepath.Join(dir, "nope.toml")
-	if _, err := withConfig([]string{ConfigEnv + "=" + missing}); err == nil || !strings.Contains(err.Error(), missing) {
+	if _, _, err := withConfig([]string{ConfigEnv + "=" + missing}); err == nil || !strings.Contains(err.Error(), missing) {
 		t.Errorf("named missing file: got %v", err)
 	}
 }
@@ -147,5 +153,41 @@ func TestConfigErrorExitsBeforeCommands(t *testing.T) {
 	code, out, errOut := run(d, "run", "python", "--", "gunicorn")
 	if code != 1 || out != "" || called || errOut != "Error: config "+p+": unknown setting servce_name\n" {
 		t.Fatalf("code %d out %q called %v stderr %q", code, out, called, errOut)
+	}
+}
+
+// An unknown [host] key (added by a newer loghub) must not stop the app, only install.
+func TestConfigUnknownHostKey(t *testing.T) {
+	p := writeConfig(t, t.TempDir(), "service_name = \"api\"\n[host]\nloki_url = \"https://loki.example/push\"\ntenant_id = \"15\"\n")
+	env, hostErr, err := withConfig([]string{ConfigEnv + "=" + p})
+	if err != nil || !slices.Contains(env, "LOGHUB_LOKI_URL=https://loki.example/push") {
+		t.Fatalf("env %q err %v", env, err)
+	}
+	if hostErr == nil || !strings.Contains(hostErr.Error(), "unknown setting host.tenant_id") {
+		t.Fatalf("hostErr %v", hostErr)
+	}
+
+	installed := false
+	d := Deps{
+		Environ:   []string{ConfigEnv + "=" + p},
+		RunPython: func([]string, python.RunOptions) error { return nil },
+		InstallPython: func(context.Context, python.InstallOptions) (*python.InstallResult, error) {
+			return &python.InstallResult{}, nil
+		},
+		InstallAlloy: func(context.Context, alloy.Options) (*alloy.Result, error) {
+			installed = true
+			return &alloy.Result{}, nil
+		},
+	}
+	for _, args := range [][]string{{"run", "python", "--", "gunicorn"}, {"install", "python"}} {
+		if code, _, errOut := run(d, args...); code != 0 {
+			t.Errorf("%v: code %d: %s", args, code, errOut)
+		}
+	}
+	for _, args := range [][]string{{"install"}, {"install", "--dry-run"}} {
+		code, _, errOut := run(d, args...)
+		if code != 1 || installed || !strings.Contains(errOut, "unknown setting host.tenant_id") {
+			t.Errorf("%v: code %d installed %v stderr %q", args, code, installed, errOut)
+		}
 	}
 }

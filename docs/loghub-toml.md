@@ -43,7 +43,18 @@ trace_functions = [
 
 # instrumentors to switch off for this service (entry point names)
 disabled_instrumentations = ["jinja2", "pymemcache"]
+
+# used only by `sudo loghub install` on the host
+[host]
+loki_url       = "http://loghub.example.com:3100/loki/api/v1/push"
+prometheus_url = "http://loghub.example.com:9009/api/v1/push"
+tempo_url      = "http://loghub.example.com:4318"
+pyroscope_url  = "http://loghub.example.com:4040"
 ```
+
+Top-level keys are for the app (`loghub run python`, `loghub install python`). Keys under
+`[host]` are for the host (`sudo loghub install`). In TOML, every key after the `[host]` line
+belongs to that table, so keep app keys above it.
 
 ## Settings
 
@@ -58,6 +69,11 @@ Each key becomes the environment variable LogHub already reads.
 | `disabled_instrumentations` (list) | `OTEL_PYTHON_DISABLED_INSTRUMENTATIONS` (joined with commas) | the app, through opentelemetry-instrument |
 | `disabled = true` | `LOGHUB_DISABLED=true` | `loghub run python` (starts the app without LogHub) |
 | `python` | `LOGHUB_PYTHON` | `loghub install python`, `loghub doctor python` |
+
+Under `[host]`:
+
+| Key | Environment variable | Used by |
+|---|---|---|
 | `loki_url` | `LOGHUB_LOKI_URL` | `sudo loghub install` on the host |
 | `prometheus_url` | `LOGHUB_PROMETHEUS_URL` | `sudo loghub install` |
 | `tempo_url` | `LOGHUB_TEMPO_URL` | `sudo loghub install` |
@@ -95,6 +111,15 @@ loghub run python -- gunicorn app:app
 
   ```
   Error: config loghub.toml: unknown setting servce_name
+  ```
+
+- **One exception: an unknown key under `[host]`** stops only `sudo loghub install`. The app
+  commands ignore it. A newer loghub may add host settings, and an app image built with an
+  older loghub must keep starting when the shared file gains one. The host install still
+  refuses, because it cannot apply a setting it does not know:
+
+  ```
+  Error: config loghub.toml: unknown setting host.tenant_id (this loghub is older than the file; upgrade it)
   ```
 
 `loghub doctor python` checks the values that came from the file, the same as values set as

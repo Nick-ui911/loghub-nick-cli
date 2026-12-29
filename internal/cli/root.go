@@ -32,6 +32,8 @@ type Deps struct {
 	RunPython         func([]string, python.RunOptions) error
 	LookPath          func(string) (string, error)
 	Exec              func(argv0 string, argv, envv []string) error
+
+	hostConfigErr error // unknown [host] keys in loghub.toml; only `install` fails on it
 }
 
 // Execute runs the CLI and returns the process exit code.
@@ -58,12 +60,12 @@ type usageError struct{ error }
 // Run executes args against the command tree and returns the exit code.
 func Run(version string, args []string, d Deps) int {
 	// Flag defaults and commands read d.Environ, so the config file goes in first.
-	env, err := withConfig(d.Environ)
+	env, hostErr, err := withConfig(d.Environ)
 	if err != nil {
 		fmt.Fprintln(d.Stderr, "Error:", err)
 		return 1
 	}
-	d.Environ = env
+	d.Environ, d.hostConfigErr = env, hostErr
 	// Cobra's own errors (unknown command, bad flag, wrong args) all happen
 	// before PersistentPreRun, so anything failing earlier is a usage error.
 	started := false
@@ -102,7 +104,7 @@ http/protobuf to $LOGHUB_OTLP_ENDPOINT.
 
 Settings come from LOGHUB_* environment variables, or from loghub.toml in the
 current directory ($LOGHUB_CONFIG to name another file). A variable that is
-set wins over the file.`,
+set wins over the file. Its [host] table holds the settings of 'loghub install'.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
@@ -129,6 +131,9 @@ func installCmd(d Deps) *cobra.Command {
 		Short: "Install or reuse Grafana Alloy and apply the LogHub pipeline config",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if d.hostConfigErr != nil {
+				return d.hostConfigErr
+			}
 			// alloy.Install reports progress and its outcome to Out.
 			_, err := d.InstallAlloy(cmd.Context(), alloy.Options{
 				Runner: d.Runner, Root: root, Destinations: dest, DryRun: dryRun, Out: d.Stdout, Euid: d.Euid,
