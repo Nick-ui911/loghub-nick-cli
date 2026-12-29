@@ -69,6 +69,12 @@ repository variable:
 | `LOGHUB_RELEASE_ENABLED=true` | the GitHub Release: binaries, checksums and installer |
 | `LOGHUB_PYPI_ENABLED=true` | `loghub-cli` on public PyPI, through trusted publishing; set up as described in the workflow comments |
 
+With `LOGHUB_RELEASE_ENABLED=true`, every push to `main` also replaces an `edge`
+pre-release, versioned like `v1.0.0-2-g0b2e7bf` (last tag, commits since, commit). It is
+for test hosts: it is never marked latest and never goes to PyPI, so `releases/latest`
+stays on the last `v*` tag. Install it with
+`curl -fsSL https://github.com/Nick-ui911/loghub-nick-cli/releases/download/edge/install.sh | sudo LOGHUB_VERSION=edge sh`.
+
 ## Install
 
 | Where | Command |

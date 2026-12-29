@@ -10,10 +10,16 @@
 #   or: gh variable set LOGHUB_RELEASE_ENABLED --body true
 # Then push a tag (git tag v1.0.0 && git push origin v1.0.0) or run this workflow
 # manually with a version. Delete the variable to disable publishing again.
+#
+# Every push to main also builds an "edge" pre-release (same switch). It is
+# replaced on each push, never marked latest, and not sent to PyPI, so
+# releases/latest and install.sh keep the last v* tag. Test hosts install it with:
+#   curl -fsSL https://github.com/Nick-ui911/loghub-nick-cli/releases/download/edge/install.sh | sudo LOGHUB_VERSION=edge sh
 name: release
 
 on:
   push:
+    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
     inputs:
@@ -32,6 +38,8 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # tags, for the edge version
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: 1.27.5
@@ -40,6 +48,10 @@ jobs:
         env:
           VERSION: ${{ inputs.version || github.ref_name }}
         run: |
+          # A push to main: last tag + commits since + commit, e.g. v1.0.0-2-g0b2e7bf.
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == branch ]]; then
+            VERSION=$(git describe --tags --match 'v*')
+          fi
           if ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
             echo "::error::version '$VERSION' is not vMAJOR.MINOR.PATCH[-pre]"; exit 1
           fi
@@ -57,8 +69,10 @@ jobs:
           (cd dist && sha256sum loghub-linux-* > SHA256SUMS && cat SHA256SUMS)
           # The one-line installer, pointed at this repo's releases.
           sed "s|__GITHUB_REPOSITORY__|$GITHUB_REPOSITORY|" scripts/install.sh > dist/install.sh
-          # PyPI wheels (loghub-cli) wrapping the same binaries.
-          python3 scripts/build_wheels.py "$VERSION" dist --source-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          # PyPI wheels (loghub-cli) wrapping the same binaries; not for edge builds.
+          if [[ "$GITHUB_REF_TYPE" == tag || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            python3 scripts/build_wheels.py "$VERSION" dist --source-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          fi
       - name: Check embedded version
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -71,7 +85,7 @@ jobs:
 
   publish:
     needs: build
-    if: vars.LOGHUB_RELEASE_ENABLED == 'true'
+    if: vars.LOGHUB_RELEASE_ENABLED == 'true' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -89,6 +103,33 @@ jobs:
           gh release create "$VERSION" dist/loghub-linux-amd64 dist/loghub-linux-arm64 dist/SHA256SUMS dist/install.sh \
             --title "$VERSION" --generate-notes --target "$GITHUB_SHA"
 
+  # Replaces the "edge" pre-release with this push to main.
+  edge:
+    needs: build
+    if: vars.LOGHUB_RELEASE_ENABLED == 'true' && github.event_name == 'push' && github.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: edge-release
+      cancel-in-progress: true
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: loghub-${{ needs.build.outputs.version }}
+          path: dist
+      - name: Replace the edge pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          # shortcut: delete then create leaves edge missing for a few seconds; fine for test hosts.
+          gh release delete edge --cleanup-tag --yes || true
+          gh release create edge dist/loghub-linux-amd64 dist/loghub-linux-arm64 dist/SHA256SUMS dist/install.sh \
+            --prerelease --latest=false --target "$GITHUB_SHA" --title "edge ($VERSION)" \
+            --notes "Built from $GITHUB_SHA on main. Replaced on every push; for test hosts only."
+
   # Publishes the wheels to public PyPI as `loghub-cli` (pip install loghub-cli).
   # DISABLED until the repository variable LOGHUB_PYPI_ENABLED is "true". Uses PyPI
   # trusted publishing (OIDC), so no API token is stored. One-time setup on pypi.org:
@@ -97,7 +138,7 @@ jobs:
   # Then create a GitHub environment named "pypi" (Settings > Environments).
   pypi:
     needs: build
-    if: vars.LOGHUB_PYPI_ENABLED == 'true'
+    if: vars.LOGHUB_PYPI_ENABLED == 'true' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
