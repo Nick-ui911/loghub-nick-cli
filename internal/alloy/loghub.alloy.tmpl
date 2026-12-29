@@ -9,10 +9,11 @@
 
 loki.write "loghub" {
 	endpoint {
-		url{{if .Tenant}}      {{end}} = {{q .LokiURL}}
+		url               = {{q .LokiURL}}
 {{- if .Tenant}}
-		tenant_id = {{q .Tenant}}
+		tenant_id         = {{q .Tenant}}
 {{- end}}
+		retry_on_http_429 = true
 	}
 }
 
@@ -32,6 +33,7 @@ otelcol.exporter.otlphttp "loghub" {
 {{- if .Tenant}}
 		headers  = {"X-Scope-OrgID" = {{q .Tenant}}}
 {{- end}}
+		timeout  = "10s"
 	}
 
 	sending_queue {
@@ -92,23 +94,33 @@ loki.source.docker "loghub" {
 	host          = "unix:///var/run/docker.sock"
 	targets       = discovery.docker.loghub.targets
 	relabel_rules = discovery.relabel.loghub_containers.rules
-	forward_to    = [loki.relabel.loghub.receiver]
+	forward_to    = [loki.process.loghub.receiver]
 }
 {{- if .LogFiles}}
 
 local.file_match "loghub_files" {
 	path_targets = [
 {{- range .LogFiles}}
-		{"__path__" = {{q .Path}}, "job" = {{q .Job}}{{if .LogType}}, "log_type" = {{q .LogType}}{{end}}},
+		{"__path__" = {{q .Path}}, "job" = {{q .Job}}{{range .Labels}}, {{q .Name}} = {{q .Value}}{{end}}},
 {{- end}}
 	]
 }
 
+// tail_from_end: on first sight a file is read from its end, so taking over an
+// existing setup does not send old lines again.
 loki.source.file "loghub_files" {
-	targets    = local.file_match.loghub_files.targets
-	forward_to = [loki.relabel.loghub.receiver]
+	targets       = local.file_match.loghub_files.targets
+	forward_to    = [loki.process.loghub.receiver]
+	tail_from_end = true
 }
 {{- end}}
+
+// Strips ANSI colour codes from every line.
+loki.process "loghub" {
+	forward_to = [loki.relabel.loghub.receiver]
+
+	stage.decolorize { }
+}
 
 // instance (this host){{if .Labels}} and the static labels{{end}}, only where a stream lacks them.
 loki.relabel "loghub" {
@@ -133,11 +145,27 @@ loki.relabel "loghub" {
 
 // ---- Metrics: host metrics and app OTLP metrics -> Prometheus ---------------
 
-prometheus.exporter.unix "loghub" { }
+// Container network devices (veth*, cali*, docker ids) would add series per container.
+prometheus.exporter.unix "loghub" {
+	include_exporter_metrics = true
+
+	filesystem {
+		mount_timeout = "5s"
+	}
+
+	netclass {
+		ignored_devices = "^(veth.*|cali.*|[a-f0-9]{15})$"
+	}
+
+	netdev {
+		device_exclude = "^(veth.*|cali.*|[a-f0-9]{15})$"
+	}
+}
 
 prometheus.scrape "loghub_host" {
-	targets    = prometheus.exporter.unix.loghub.targets
-	forward_to = [prometheus.relabel.loghub.receiver]
+	targets         = prometheus.exporter.unix.loghub.targets
+	forward_to      = [prometheus.relabel.loghub.receiver]
+	scrape_interval = "15s"
 }
 
 otelcol.exporter.prometheus "loghub" {
@@ -190,7 +218,8 @@ otelcol.receiver.otlp "loghub" {
 	}
 
 	http {
-		endpoint = {{q .HTTP}}
+		endpoint              = {{q .HTTP}}
+		max_request_body_size = "4MiB"
 	}
 
 	output {
@@ -243,11 +272,17 @@ otelcol.processor.batch "loghub" {
 	}
 }
 
-// ---- CPU profiles: eBPF -> Pyroscope (needs root, see the systemd drop-in) ---
+// ---- CPU profiles: eBPF -> Pyroscope, every process on the host (needs root) --
 
-// instance (this host){{if .Labels}} and the static labels{{end}}, only where a target lacks them.
+// Joined with the container targets, so a container's processes keep its
+// service_name, environment and container labels.
+discovery.process "loghub" {
+	join = discovery.relabel.loghub_containers.output
+}
+
+// instance (this host){{if .Labels}} and the static labels{{end}}, only where a process lacks them.
 discovery.relabel "loghub_profiles" {
-	targets = discovery.relabel.loghub_containers.output
+	targets = discovery.process.loghub.targets
 
 	rule {
 		source_labels = ["instance"]

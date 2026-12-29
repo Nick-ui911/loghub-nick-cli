@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/Nick-ui911/loghub-nick-cli/internal/alloy"
+	"github.com/Nick-ui911/loghub-nick-cli/internal/hostexec"
 	"github.com/Nick-ui911/loghub-nick-cli/internal/python"
 )
 
@@ -47,6 +48,7 @@ take_over = true
 [[host.log_files]]
 path = "/var/app/current/logs/app.log"
 job = "billing"
+namespace = "/log/billing"
 
 [[host.log_files]]
 path = "/var/log/billing/*.err"
@@ -76,7 +78,7 @@ func TestConfigAllSettings(t *testing.T) {
 		"LOGHUB_TENANT_ID=15",
 		"LOGHUB_OTLP_LISTEN=docker0",
 		"LOGHUB_LABELS=company=Walkover,env=test",
-		"LOGHUB_LOG_FILES=path=/var/app/current/logs/app.log,job=billing;path=/var/log/billing/*.err,job=billing,log_type=error",
+		"LOGHUB_LOG_FILES=path=/var/app/current/logs/app.log,job=billing,namespace=/log/billing;path=/var/log/billing/*.err,job=billing,log_type=error",
 		"LOGHUB_TAKE_OVER=true",
 	)
 	if !slices.Equal(got, want) {
@@ -225,8 +227,9 @@ func TestInstallOptions(t *testing.T) {
 	want := alloy.Pipeline{
 		TenantID: "15",
 		Listen:   "docker0",
-		Labels:   []string{"company=Walkover", "env=test"},
-		LogFiles: []string{"path=/var/app/current/logs/app.log,job=billing", "path=/var/log/billing/*.err,job=billing,log_type=error"},
+		// env is given in [host] labels; service_name comes from the app's service_name.
+		Labels:   []string{"company=Walkover", "env=test", "service_name=billing-api"},
+		LogFiles: []string{"path=/var/app/current/logs/app.log,job=billing,namespace=/log/billing", "path=/var/log/billing/*.err,job=billing,log_type=error"},
 	}
 	if fmt.Sprint(got.Pipeline) != fmt.Sprint(want) || !got.TakeOver || got.InterfaceIP != nil {
 		t.Errorf("from file: %+v take-over %v", got.Pipeline, got.TakeOver)
@@ -234,7 +237,7 @@ func TestInstallOptions(t *testing.T) {
 
 	_, _, _ = run(d, "install", "--tenant-id", "42", "--otlp-listen", "10.0.0.5", "--label", "env=prod", "--label", "product=MSG91",
 		"--log-file", "path=/x.log,job=x", "--take-over=false")
-	want = alloy.Pipeline{TenantID: "42", Listen: "10.0.0.5", Labels: []string{"env=prod", "product=MSG91"}, LogFiles: []string{"path=/x.log,job=x"}}
+	want = alloy.Pipeline{TenantID: "42", Listen: "10.0.0.5", Labels: []string{"env=prod", "product=MSG91", "service_name=billing-api"}, LogFiles: []string{"path=/x.log,job=x"}}
 	if fmt.Sprint(got.Pipeline) != fmt.Sprint(want) || got.TakeOver {
 		t.Errorf("flags: %+v take-over %v", got.Pipeline, got.TakeOver)
 	}
@@ -245,5 +248,35 @@ func TestInstallOptions(t *testing.T) {
 	d.Environ = []string{"LOGHUB_TAKE_OVER=yes please"}
 	if code, _, errOut := run(d, "install"); code != 2 || !strings.Contains(errOut, `LOGHUB_TAKE_OVER="yes please" is not true or false`) {
 		t.Errorf("bad LOGHUB_TAKE_OVER: code %d %q", code, errOut)
+	}
+}
+
+// On Elastic Beanstalk, LOGHUB_* properties rank between real variables and the file.
+func TestEBProperties(t *testing.T) {
+	p := writeConfig(t, t.TempDir(), "service_name = \"api\"\nenvironment = \"staging\"\n[host]\ntenant_id = \"1\"\n")
+	var got alloy.Options
+	props := `{"LOGHUB_ENVIRONMENT": "prod", "LOGHUB_TENANT_ID": "7", "LOGHUB_OTLP_LISTEN": "docker0", "SERVICE_NAME": "ignored"}`
+	f := &hostexec.Fake{Handlers: map[string]hostexec.Handler{ebGetConfig: hostexec.Out(props)}}
+	d := Deps{
+		Environ:      []string{ConfigEnv + "=" + p, "LOGHUB_TENANT_ID=9"},
+		Runner:       f,
+		InstallAlloy: func(_ context.Context, o alloy.Options) (*alloy.Result, error) { got = o; return &alloy.Result{}, nil },
+	}
+	if code, _, errOut := run(d, "install"); code != 0 {
+		t.Fatalf("code %d: %s", code, errOut)
+	}
+	// variable 9 beats property 7 beats file 1; property prod beats file staging
+	want := alloy.Pipeline{TenantID: "9", Listen: "docker0", Labels: []string{"env=prod", "service_name=api"}}
+	if fmt.Sprint(got.Pipeline) != fmt.Sprint(want) {
+		t.Errorf("got %+v, want %+v", got.Pipeline, want)
+	}
+	if c := f.Calls(); len(c) != 1 || c[0] != ebGetConfig+" environment" {
+		t.Errorf("calls %q", c)
+	}
+
+	f.Handlers[ebGetConfig] = hostexec.Out("not json")
+	code, _, errOut := run(d, "install")
+	if code != 0 || !strings.Contains(errOut, "ignoring Elastic Beanstalk environment properties") || got.Pipeline.TenantID != "9" {
+		t.Errorf("bad properties: code %d stderr %q", code, errOut)
 	}
 }

@@ -51,7 +51,7 @@ type Pipeline struct {
 	TenantID string   // sent as X-Scope-OrgID to all four destinations; empty sends none
 	Listen   string   // OTLP receiver address: empty (0.0.0.0), an IP, or an interface such as docker0
 	Labels   []string // name=value, added to metrics, logs, spans and profiles that lack the label
-	LogFiles []string // path=/abs/file.log,job=name[,log_type=type]: extra log files to tail
+	LogFiles []string // path=/abs/file.log,job=name[,label=value...]: extra log files to tail
 }
 
 // Options configures Install.
@@ -128,7 +128,10 @@ type label struct{ Name, Value string }
 // Replacement is Value for a relabel rule, where "$" starts a group reference.
 func (l label) Replacement() string { return strings.ReplaceAll(l.Value, "$", "$$") }
 
-type logFile struct{ Path, Job, LogType string }
+type logFile struct {
+	Path, Job string
+	Labels    []label // log_type, namespace, ...; sorted by name
+}
 
 var (
 	labelNameRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
@@ -184,19 +187,22 @@ func (p Pipeline) parse() ([]label, []logFile, error) {
 	for _, raw := range p.LogFiles {
 		var f logFile
 		problem := ""
+		names := map[string]bool{}
 		for _, part := range strings.Split(raw, ",") {
 			k, v, _ := strings.Cut(strings.TrimSpace(part), "=")
-			switch k {
-			case "path":
+			switch {
+			case k == "path":
 				f.Path = v
-			case "job":
+			case k == "job":
 				f.Job = v
-			case "log_type":
-				f.LogType = v
+			case !labelNameRe.MatchString(k) || strings.HasPrefix(k, "__") || reservedLabels[k] || names[k] || v == "":
+				problem = fmt.Sprintf("has the bad field %q: use path, job and other name=value labels, each once", part)
 			default:
-				problem = fmt.Sprintf("has the unknown field %q (use path, job, log_type)", k)
+				names[k] = true
+				f.Labels = append(f.Labels, label{k, v})
 			}
 		}
+		sort.Slice(f.Labels, func(i, j int) bool { return f.Labels[i].Name < f.Labels[j].Name })
 		switch {
 		case problem != "":
 		case !path.IsAbs(f.Path):

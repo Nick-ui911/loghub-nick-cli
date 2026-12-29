@@ -1,8 +1,11 @@
 package cli
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"slices"
@@ -11,6 +14,7 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"github.com/Nick-ui911/loghub-nick-cli/internal/doctor"
+	"github.com/Nick-ui911/loghub-nick-cli/internal/hostexec"
 )
 
 const (
@@ -30,19 +34,15 @@ type fileConfig struct {
 	Disabled                 bool     `toml:"disabled"`
 	Python                   string   `toml:"python"`
 	Host                     struct {
-		LokiURL       string            `toml:"loki_url"`
-		PrometheusURL string            `toml:"prometheus_url"`
-		TempoURL      string            `toml:"tempo_url"`
-		PyroscopeURL  string            `toml:"pyroscope_url"`
-		TenantID      string            `toml:"tenant_id"`
-		OTLPListen    string            `toml:"otlp_listen"`
-		Labels        map[string]string `toml:"labels"`
-		LogFiles      []struct {
-			Path    string `toml:"path"`
-			Job     string `toml:"job"`
-			LogType string `toml:"log_type"`
-		} `toml:"log_files"`
-		TakeOver bool `toml:"take_over"`
+		LokiURL       string              `toml:"loki_url"`
+		PrometheusURL string              `toml:"prometheus_url"`
+		TempoURL      string              `toml:"tempo_url"`
+		PyroscopeURL  string              `toml:"pyroscope_url"`
+		TenantID      string              `toml:"tenant_id"`
+		OTLPListen    string              `toml:"otlp_listen"`
+		Labels        map[string]string   `toml:"labels"`
+		LogFiles      []map[string]string `toml:"log_files"` // path, job, and any other labels
+		TakeOver      bool                `toml:"take_over"`
 	} `toml:"host"`
 }
 
@@ -93,9 +93,11 @@ func withConfig(environ []string) (env []string, hostErr error, err error) {
 		labels = append(labels, k+"="+c.Host.Labels[k])
 	}
 	for _, f := range c.Host.LogFiles {
-		e := "path=" + f.Path + ",job=" + f.Job
-		if f.LogType != "" {
-			e += ",log_type=" + f.LogType
+		e := "path=" + f["path"] + ",job=" + f["job"]
+		for _, k := range slices.Sorted(maps.Keys(f)) {
+			if k != "path" && k != "job" {
+				e += "," + k + "=" + f[k]
+			}
 		}
 		files = append(files, e)
 	}
@@ -123,4 +125,35 @@ func withConfig(environ []string) (env []string, hostErr error, err error) {
 		}
 	}
 	return out, hostErr, nil
+}
+
+// ebGetConfig prints an Elastic Beanstalk environment's properties as JSON.
+const ebGetConfig = "/opt/elasticbeanstalk/bin/get-config"
+
+// withEBProperties adds the LOGHUB_* Elastic Beanstalk environment properties that
+// environ does not set, so a deploy hook needs no code to pass them on. They rank
+// between real variables and loghub.toml. Elsewhere it returns environ unchanged.
+func withEBProperties(ctx context.Context, r hostexec.Runner, environ []string, stderr io.Writer) []string {
+	if r == nil {
+		return environ
+	}
+	if _, err := r.LookPath(ebGetConfig); err != nil {
+		return environ
+	}
+	out, err := r.Run(ctx, ebGetConfig, "environment")
+	var props map[string]string
+	if err == nil {
+		err = json.Unmarshal(out, &props)
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "loghub: ignoring Elastic Beanstalk environment properties: %v\n", err)
+		return environ
+	}
+	env := slices.Clip(environ)
+	for _, k := range slices.Sorted(maps.Keys(props)) {
+		if strings.HasPrefix(k, "LOGHUB_") && props[k] != "" && doctor.Getenv(environ, k) == "" {
+			env = append(env, k+"="+props[k])
+		}
+	}
+	return env
 }

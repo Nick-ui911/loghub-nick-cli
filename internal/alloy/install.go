@@ -28,7 +28,7 @@ const (
 	// /var/run/docker.sock, so loghub runs the service as root.
 	dropInContent = "# Managed by loghub: pyroscope.ebpf needs root to load eBPF programs, and the\n" +
 		"# docker log/profile pipelines read /var/run/docker.sock.\n" +
-		"[Service]\nUser=root\n"
+		"[Service]\nUser=root\nRestart=always\nRestartSec=5\n"
 
 	// Added when the OTLP receiver binds docker0, which Docker creates when it starts.
 	dropInDocker = "\n# The OTLP receiver binds docker0, which exists only once Docker has started.\n" +
@@ -385,11 +385,11 @@ func describe(out io.Writer, p Pipeline, listenFrom string, takeOver bool) {
 		fmt.Fprintln(out, "Extra log files: none")
 	}
 	for _, f := range files {
-		lt := ""
-		if f.LogType != "" {
-			lt = ", log_type=" + f.LogType
+		extra := ""
+		for _, l := range f.Labels {
+			extra += ", " + l.Name + "=" + l.Value
 		}
-		fmt.Fprintf(out, "Extra log file: %s (job=%s%s)\n", f.Path, f.Job, lt)
+		fmt.Fprintf(out, "Extra log file: %s (job=%s%s)\n", f.Path, f.Job, extra)
 	}
 	if takeOver {
 		fmt.Fprintln(out, "Take over: on (conflicting existing configs are moved to *"+disabledSuffix+")")
@@ -674,6 +674,9 @@ func writeFileAtomic(name string, data []byte, perm fs.FileMode) error {
 // besides read-only detection is `alloy fmt` on a temp file.
 func (h *host) dryRun(out io.Writer, run func(string, ...string) ([]byte, error), pkg string, installed bool, t *target, cfg []byte) (*Result, error) {
 	res := &Result{ConfigPath: t.managed}
+	if t.managed == "" { // the service setup is unusable; conflictErr says why
+		return res, conflictErr(t)
+	}
 	if installed {
 		fmt.Fprintln(out, "Alloy: already installed, would be reused.")
 	} else {

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -63,8 +64,9 @@ type usageError struct{ error }
 
 // Run executes args against the command tree and returns the exit code.
 func Run(version string, args []string, d Deps) int {
-	// Flag defaults and commands read d.Environ, so the config file goes in first.
-	env, hostErr, err := withConfig(d.Environ)
+	// Flag defaults and commands read d.Environ, so the settings go in first:
+	// variables, then Elastic Beanstalk properties, then loghub.toml.
+	env, hostErr, err := withConfig(withEBProperties(context.Background(), d.Runner, d.Environ, d.Stderr))
 	if err != nil {
 		fmt.Fprintln(d.Stderr, "Error:", err)
 		return 1
@@ -143,6 +145,13 @@ func installCmd(d Deps) *cobra.Command {
 			if pipe.TenantID == "" {
 				pipe.TenantID = doctor.Getenv(d.Environ, "LOGHUB_TENANT_ID")
 			}
+			// env and service_name follow the app settings unless a label gives them.
+			for _, l := range [][2]string{{"env", "LOGHUB_ENVIRONMENT"}, {"service_name", "LOGHUB_SERVICE_NAME"}} {
+				given := slices.ContainsFunc(pipe.Labels, func(s string) bool { return strings.HasPrefix(s, l[0]+"=") })
+				if v := doctor.Getenv(d.Environ, l[1]); v != "" && !given {
+					pipe.Labels = append(pipe.Labels, l[0]+"="+v)
+				}
+			}
 			if v := doctor.Getenv(d.Environ, "LOGHUB_TAKE_OVER"); v != "" && !cmd.Flags().Changed("take-over") {
 				b, err := strconv.ParseBool(v)
 				if err != nil {
@@ -181,7 +190,7 @@ func installCmd(d Deps) *cobra.Command {
 	f.StringArrayVar(&pipe.Labels, "label", list("LOGHUB_LABELS", ","),
 		"static label name=value added to metrics, logs, spans and profiles that lack it; repeatable (env LOGHUB_LABELS, comma-separated)")
 	f.StringArrayVar(&pipe.LogFiles, "log-file", list("LOGHUB_LOG_FILES", ";"),
-		"extra log file to tail: path=/abs/file.log,job=name[,log_type=type]; repeatable (env LOGHUB_LOG_FILES, ;-separated)")
+		"extra log file to tail: path=/abs/file.log,job=name[,label=value...]; repeatable (env LOGHUB_LOG_FILES, ;-separated)")
 	f.BoolVar(&takeOver, "take-over", false,
 		"move existing Alloy configs that conflict with LogHub to <file>.loghub-disabled instead of stopping (env LOGHUB_TAKE_OVER)")
 	f.BoolVar(&dryRun, "dry-run", false, "render and validate the config, change nothing")

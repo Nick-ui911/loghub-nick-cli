@@ -37,12 +37,19 @@ Each option has a flag, an environment variable and a key under `[host]` in
 list options, one `--label` or `--log-file` flag replaces the whole list from the
 variable or the file.
 
+**On Elastic Beanstalk** (when `/opt/elasticbeanstalk/bin/get-config` exists),
+every `loghub` command also reads the environment's `LOGHUB_*` properties. They
+rank between real variables and `loghub.toml`, so per-environment values (for
+example `LOGHUB_ENVIRONMENT=prod`) need no code in the deploy hook. Other
+properties are ignored. If the properties cannot be read, loghub says so on
+stderr and goes on without them.
+
 | Flag | Env | `[host]` key | What it does |
 |------|-----|--------------|--------------|
 | `--tenant-id 15` | `LOGHUB_TENANT_ID` | `tenant_id = "15"` | Sends `X-Scope-OrgID: 15` to all four destinations (`tenant_id` on `loki.write`, a header on the other three). Empty sends none. |
 | `--otlp-listen docker0` | `LOGHUB_OTLP_LISTEN` | `otlp_listen = "docker0"` | Where the OTLP receiver listens: an IP, or an interface name resolved to its IPv4 at install time. Empty (the default) is `0.0.0.0`. |
 | `--label env=test` (repeatable) | `LOGHUB_LABELS` (`a=1,b=2`) | `labels = { env = "test" }` | Static labels for metrics, logs, spans and profiles. |
-| `--log-file path=/x.log,job=x[,log_type=t]` (repeatable) | `LOGHUB_LOG_FILES` (entries separated by `;`) | `[[host.log_files]]` with `path`, `job`, `log_type` | Extra log files to tail, each with its own `job` and optional `log_type`. `path` may be a glob. |
+| `--log-file path=/x.log,job=x[,name=value...]` (repeatable) | `LOGHUB_LOG_FILES` (entries separated by `;`) | `[[host.log_files]]` with `path`, `job` and any other labels (`log_type`, `namespace`, ...) | Extra log files to tail, each with its own `job` and labels. `path` may be a glob. Read from the end on first sight (`tail_from_end`), so old lines are not sent again. |
 | `--take-over` | `LOGHUB_TAKE_OVER=true` | `take_over = true` | Moves existing configs that conflict with LogHub aside instead of stopping. See [Taking over](#taking-over-an-existing-config). |
 
 Rules the options are checked against (before anything happens, like the URLs):
@@ -51,13 +58,19 @@ Rules the options are checked against (before anything happens, like the URLs):
 - label names match `[a-zA-Z_][a-zA-Z0-9_]*`, do not start with `__`, appear once,
   and are not `instance` or `service_instance_id` (loghub sets those); values
   are not empty and contain no commas;
-- log files have an absolute `path` and a `job`, each path once.
+- log files have an absolute `path` and a `job`, each path once; their other
+  fields follow the label-name rules.
 
 **Interface addresses.** `docker0` is resolved when install runs. If it does not
 exist (Docker not started), install prints a `WARNING`, listens on `0.0.0.0` for
 now, and binds `docker0` on the next run. With `docker0`, the systemd drop-in
 also orders Alloy after Docker (see below): Alloy cannot bind an address that
 does not exist yet, and its OTLP receiver exits instead of retrying.
+
+**`env` and `service_name` come from the app settings.** Unless a label gives
+them, `loghub install` adds `env` = `environment` and `service_name` =
+`service_name` from the top of the same `loghub.toml` (or `LOGHUB_ENVIRONMENT` /
+`LOGHUB_SERVICE_NAME`). So the fixed labels are the only ones to write in `[host]`.
 
 **How labels are added.** A static label is added only where the data does not
 already have it; nothing is overwritten. So a container's `environment` or
@@ -71,9 +84,43 @@ kept as `service_instance_id`, and `instance` becomes the host name.
 | Metrics (host and app) | `prometheus.relabel "loghub"` | series labels |
 | Logs (containers and files) | `loki.relabel "loghub"` | stream labels |
 | Spans | `otelcol.processor.attributes "loghub"`, action `insert` | **span** attributes (`span.env` in TraceQL), not resource attributes |
-| Profiles | `discovery.relabel "loghub_profiles"` | profile labels |
+| Profiles | `discovery.relabel "loghub_profiles"` | profile labels; host processes (nginx, ...) get `service_name` from the app settings, container processes keep their container's |
 
-### Example: one EB host, everything set
+### Example: one EB service, settings only in loghub.toml
+
+The service's `loghub.toml` (the app reads the top, `loghub install` reads `[host]`
+and takes `env` and `service_name` from the top):
+
+```toml
+service_name  = "aws-inventory"
+environment   = "test"                  # EB property LOGHUB_ENVIRONMENT overrides it
+otlp_endpoint = "http://172.17.0.1:4318"
+
+[host]
+loki_url       = "http://loghub.msg91.com:3100/loki/api/v1/push"
+prometheus_url = "http://loghub.msg91.com:9009/api/v1/push"
+tempo_url      = "http://loghub.msg91.com:4318"
+pyroscope_url  = "http://loghub.msg91.com:4040"
+tenant_id      = "15"
+otlp_listen    = "docker0"
+labels         = { company = "Walkover", product = "MSG91", service_type = "test" }
+take_over      = true
+
+[[host.log_files]]
+path      = "/var/app/current/aws_inventory/logs/app.log"
+job       = "aws-inventory"
+log_type  = "aws-inventory"
+namespace = "/log/aws-inventory"
+```
+
+The host step is one line, with no logic (an EB `postdeploy` hook, or the
+launch template / AMI for all services):
+
+```sh
+curl -fsSL https://github.com/Nick-ui911/loghub-nick-cli/releases/latest/download/install.sh | sh && LOGHUB_CONFIG=/var/app/current/loghub.toml loghub install
+```
+
+The same with flags only:
 
 ```sh
 sudo loghub install \
@@ -83,31 +130,14 @@ sudo loghub install \
   --pyroscope-url  http://loghub.msg91.com:4040 \
   --tenant-id 15 \
   --otlp-listen docker0 \
-  --label env=test --label company=Walkover --label product=MSG91 --label service_type=api \
-  --log-file path=/var/app/current/aws_inventory/logs/app.log,job=aws-inventory \
+  --label env=test --label service_name=aws-inventory \
+  --label company=Walkover --label product=MSG91 --label service_type=test \
+  --log-file path=/var/app/current/aws_inventory/logs/app.log,job=aws-inventory,namespace=/log/aws-inventory \
   --take-over
 ```
 
-The same in `loghub.toml`, run with `sudo LOGHUB_CONFIG=/path/to/loghub.toml loghub install`:
-
-```toml
-[host]
-loki_url       = "http://loghub.msg91.com:3100/loki/api/v1/push"
-prometheus_url = "http://loghub.msg91.com:9009/api/v1/push"
-tempo_url      = "http://loghub.msg91.com:4318"
-pyroscope_url  = "http://loghub.msg91.com:4040"
-tenant_id      = "15"
-otlp_listen    = "docker0"
-labels         = { env = "test", company = "Walkover", product = "MSG91", service_type = "api" }
-take_over      = true
-
-[[host.log_files]]
-path = "/var/app/current/aws_inventory/logs/app.log"
-job  = "aws-inventory"
-```
-
-Run it from the deploy hook on every deploy: with the same inputs, the second run
-reports "nothing to do" and does not restart Alloy.
+With the same inputs, the next run reports "nothing to do" and does not restart
+Alloy, so the hook can run on every deploy.
 
 ## What the pipeline does
 
@@ -116,27 +146,35 @@ pipelines in the same Alloy. The four write components come first in the file.
 
 - **Logs**: `discovery.docker` (unix:///var/run/docker.sock), then
   `discovery.relabel`, then `loki.source.docker`, then `loki.relabel`, then
-  `loki.write`. The first relabel step maps container label `loghub.service` to
-  `service_name`, `loghub.environment` to `environment`, and the container name
-  to `container`. With `--log-file`, `local.file_match` and `loki.source.file`
-  tail those files into the same `loki.relabel`.
-- **Metrics**: host metrics flow from `prometheus.exporter.unix` through
-  `prometheus.scrape` and `prometheus.relabel "loghub"` to
+  `loki.process` (strips ANSI colours), then `loki.relabel`, then `loki.write`
+  (retries on HTTP 429). The first relabel step maps container label
+  `loghub.service` to `service_name`, `loghub.environment` to `environment`, and
+  the container name to `container`. With `--log-file`, `local.file_match` and
+  `loki.source.file` (from the end of each file on first sight) feed the same
+  `loki.process`.
+- **Metrics**: host metrics flow from `prometheus.exporter.unix` (its own
+  metrics included; container network devices `veth*`, `cali*` and docker ids
+  excluded; filesystem mount timeout 5 s) through `prometheus.scrape` (every
+  15 s) and `prometheus.relabel "loghub"` to
   `prometheus.remote_write`. App OTLP metrics go through
   `otelcol.exporter.prometheus` and `prometheus.relabel "loghub_app"`
   (`instance` to `service_instance_id`, then `instance` = host name) into the same
   path.
 - **Traces and app metrics**: `otelcol.receiver.otlp` listens on gRPC `:4317` and
-  HTTP `:4318` (on `0.0.0.0` unless `--otlp-listen` says otherwise), then
+  HTTP `:4318` (on `0.0.0.0` unless `--otlp-listen` says otherwise; HTTP bodies
+  up to 4 MiB), then
   `otelcol.processor.memory_limiter` (refuses data above 20% of host memory,
   spike limit 4%, checked every 1 s), then `otelcol.processor.attributes` (spans
   only), then `otelcol.processor.batch` (2 s or 1024 items). Traces go to Tempo
-  through `otelcol.exporter.otlphttp` with a queue of 32 batches and retries
-  given up after 60 s. OTLP logs are not exported, because apps log to stdout,
+  through `otelcol.exporter.otlphttp` with a 10 s request timeout, a queue of 32
+  batches and retries given up after 60 s. OTLP logs are not exported, because apps log to stdout,
   which the docker pipeline already collects.
-- **CPU profiles**: `pyroscope.ebpf` profiles the docker containers, with the same
-  `service_name` and `environment` labels plus `instance` and the static labels
-  (`discovery.relabel "loghub_profiles"`), and sends to `pyroscope.write`.
+- **CPU profiles**: `pyroscope.ebpf` profiles every process on the host
+  (`discovery.process`), joined with the container targets so a container's
+  processes keep its `service_name`, `environment` and `container` labels. All
+  processes get `instance` and the static labels where missing
+  (`discovery.relabel "loghub_profiles"`), so host processes such as nginx are
+  stored under this service's `service_name`. It sends to `pyroscope.write`.
 
 ## What install does, in order
 
@@ -220,6 +258,8 @@ loghub writes `/etc/systemd/system/alloy.service.d/loghub.conf`:
 ```
 [Service]
 User=root
+Restart=always
+RestartSec=5
 ```
 
 With `--otlp-listen docker0` it also has:
@@ -321,9 +361,10 @@ directory, else its parent. Without an env file it returns
 
 ## What has been verified
 
-- The rendered template, without options (`testdata/loghub.alloy.golden`, 19
-  components) and with every option (`testdata/loghub-options.alloy.golden`, 21
-  components), was checked with the official `grafana/alloy:v1.22.1` image:
+- The rendered template, without options (`testdata/loghub.alloy.golden`, 21
+  components) and with every option (`testdata/loghub-options.alloy.golden`, 23
+  components), was checked with the official `grafana/alloy:v1.22.1` and
+  `v1.12.2` images (1.12.2 is what the EB hosts pin today):
   - `alloy fmt` exits 0 and its output equals the file byte for byte.
   - `alloy run` for about 15 s evaluates every `loghub` component with no
     evaluation errors. In the container, only runtime errors appear: no docker
@@ -350,4 +391,8 @@ Not yet verified:
 - Delivery to real Loki, Prometheus, Tempo and Pyroscope endpoints, and that
   they accept the tenant header.
 - The labels as they arrive in Loki, Prometheus, Tempo and Pyroscope.
+- Whole-host process discovery: in an unprivileged container it sees only its
+  own process (`/proc/<pid>/exe` is not readable); on a host Alloy runs as root.
+- Reading Elastic Beanstalk properties with `get-config environment` on a real
+  EB instance (tested with a fake only).
 - Whether another process on the host already holds port 4317 or 4318.

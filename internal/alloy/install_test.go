@@ -555,7 +555,7 @@ func TestListenDocker0(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := h.read("/etc/alloy/loghub.alloy")
-	if !strings.Contains(cfg, `endpoint = "172.17.0.1:4317"`) || !strings.Contains(cfg, `endpoint = "172.17.0.1:4318"`) || strings.Contains(cfg, "0.0.0.0") {
+	if !strings.Contains(cfg, `endpoint = "172.17.0.1:4317"`) || !strings.Contains(cfg, `= "172.17.0.1:4318"`) || strings.Contains(cfg, "0.0.0.0") {
 		t.Errorf("receiver not bound to docker0:\n%s", cfg)
 	}
 	if got := h.read(dropInPath); !strings.Contains(got, "[Unit]\nAfter=docker.service\nWants=docker.service\n") || !strings.Contains(got, "[Service]\nUser=root\n") {
@@ -575,7 +575,7 @@ func TestListenDocker0MissingFallsBack(t *testing.T) {
 	if !strings.Contains(h.out.String(), "WARNING: cannot resolve the OTLP listen interface docker0 (route ip+net: no such network interface); the receiver listens on 0.0.0.0 instead") {
 		t.Errorf("no warning:\n%s", h.out.String())
 	}
-	if !strings.Contains(h.read("/etc/alloy/loghub.alloy"), `endpoint = "0.0.0.0:4318"`) {
+	if !strings.Contains(h.read("/etc/alloy/loghub.alloy"), `= "0.0.0.0:4318"`) {
 		t.Error("fallback is not 0.0.0.0")
 	}
 	if !strings.Contains(h.read(dropInPath), "After=docker.service") {
@@ -586,7 +586,7 @@ func TestListenDocker0MissingFallsBack(t *testing.T) {
 	if res, err := h.installWith(func(o *Options) { o.Pipeline.Listen, o.InterfaceIP = "docker0", found }); err != nil || !res.Changed {
 		t.Fatalf("%+v %v", res, err)
 	}
-	if !strings.Contains(h.read("/etc/alloy/loghub.alloy"), `endpoint = "172.17.0.1:4318"`) {
+	if !strings.Contains(h.read("/etc/alloy/loghub.alloy"), `= "172.17.0.1:4318"`) {
 		t.Error("second run did not bind docker0")
 	}
 }
@@ -701,7 +701,7 @@ func TestDryRunShowsOptions(t *testing.T) {
 		"OTLP receiver: 172.17.0.1:4317 (gRPC) and 172.17.0.1:4318 (HTTP) (interface docker0)",
 		"Tenant header: X-Scope-OrgID ** (2 characters, hidden) on Loki, Prometheus, Tempo and Pyroscope",
 		"Labels added where missing: instance=<host name>, company=Walkover, env=test, product=MSG91, service_type=api",
-		"Extra log file: /var/app/current/aws_inventory/logs/app.log (job=aws-inventory)",
+		"Extra log file: /var/app/current/aws_inventory/logs/app.log (job=aws-inventory, log_type=app, namespace=/log/aws-inventory)",
 		"Extra log file: /var/log/app/*.err (job=aws-inventory, log_type=error)",
 		"/etc/alloy/config.alloy: would remove (take-over; its copy is /etc/alloy/config.alloy.loghub-disabled)",
 		"/etc/systemd/system/alloy.service.d/loghub.conf: would create",

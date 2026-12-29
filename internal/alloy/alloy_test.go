@@ -24,7 +24,7 @@ var testPipe = Pipeline{
 	TenantID: "15",
 	Listen:   "172.17.0.1",
 	Labels:   []string{"env=test", "company=Walkover", "product=MSG91", "service_type=api"},
-	LogFiles: []string{"path=/var/app/current/aws_inventory/logs/app.log,job=aws-inventory", "path=/var/log/app/*.err,job=aws-inventory,log_type=error"},
+	LogFiles: []string{"path=/var/app/current/aws_inventory/logs/app.log,job=aws-inventory,namespace=/log/aws-inventory,log_type=app", "path=/var/log/app/*.err,job=aws-inventory,log_type=error"},
 }
 
 func TestRenderGolden(t *testing.T) {
@@ -58,10 +58,10 @@ func TestRenderOptions(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := string(out)
-	if n := strings.Count(s, `"X-Scope-OrgID" = "15"`) + strings.Count(s, `tenant_id = "15"`); n != 4 {
+	if n := strings.Count(s, `"X-Scope-OrgID" = "15"`) + strings.Count(s, `tenant_id         = "15"`); n != 4 {
 		t.Errorf("tenant on %d destinations, want 4", n)
 	}
-	for _, want := range []string{`endpoint = "[::1]:4317"`, `endpoint = "[::1]:4318"`, `replacement   = "$$5"`, `value  = "$5"`} {
+	for _, want := range []string{`endpoint = "[::1]:4317"`, `"[::1]:4318"`, `replacement   = "$$5"`, `value  = "$5"`} {
 		if !strings.Contains(s, want) {
 			t.Errorf("config lacks %s", want)
 		}
@@ -94,7 +94,9 @@ func TestPipelineValidate(t *testing.T) {
 		{Pipeline{Labels: []string{"env=a,b"}}, "comma"},
 		{Pipeline{LogFiles: []string{"path=relative.log,job=a"}}, "absolute"},
 		{Pipeline{LogFiles: []string{"path=/a.log"}}, "needs job"},
-		{Pipeline{LogFiles: []string{"path=/a.log,job=a,level=x"}}, "unknown field \"level\""},
+		{Pipeline{LogFiles: []string{"path=/a.log,job=a,instance=x"}}, `bad field "instance=x"`},
+		{Pipeline{LogFiles: []string{"path=/a.log,job=a,1x=y"}}, `bad field "1x=y"`},
+		{Pipeline{LogFiles: []string{"path=/a.log,job=a,ns=a,ns=b"}}, `bad field "ns=b"`},
 		{Pipeline{LogFiles: []string{"path=/a.log,job=a", "path=/a.log,job=b"}}, "given twice"},
 	} {
 		err := tc.p.Validate()
@@ -124,8 +126,8 @@ func TestRenderContents(t *testing.T) {
 		}
 	}
 	blocks := regexp.MustCompile(`(?m)^([a-z][\w.]*) "([^"]*)" \{`).FindAllStringSubmatch(s, -1)
-	if len(blocks) != 19 {
-		t.Errorf("got %d labelled components, want 19", len(blocks))
+	if len(blocks) != 21 {
+		t.Errorf("got %d labelled components, want 21", len(blocks))
 	}
 	for _, b := range blocks {
 		if !strings.HasPrefix(b[2], "loghub") {

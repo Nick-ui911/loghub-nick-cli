@@ -81,8 +81,12 @@ Under `[host]`:
 | `tenant_id` | `LOGHUB_TENANT_ID` | `sudo loghub install` (X-Scope-OrgID on all four destinations) |
 | `otlp_listen` | `LOGHUB_OTLP_LISTEN` | `sudo loghub install` (an IP or an interface such as `docker0`) |
 | `labels` (table) | `LOGHUB_LABELS` (`name=value` joined with commas) | `sudo loghub install` (static labels) |
-| `[[host.log_files]]` (`path`, `job`, `log_type`) | `LOGHUB_LOG_FILES` (entries joined with `;`) | `sudo loghub install` (extra log files) |
+| `[[host.log_files]]` (`path`, `job`, other labels such as `log_type`, `namespace`) | `LOGHUB_LOG_FILES` (entries joined with `;`) | `sudo loghub install` (extra log files) |
 | `take_over = true` | `LOGHUB_TAKE_OVER=true` | `sudo loghub install` (move conflicting configs aside) |
+
+`loghub install` also takes the `env` and `service_name` labels from the top-level
+`environment` and `service_name`. On Elastic Beanstalk, `LOGHUB_*` environment
+properties rank between variables and this file.
 
 What each one does, with a full example: [docs/alloy.md](alloy.md#options).
 
