@@ -78,6 +78,13 @@ Under `[host]`:
 | `prometheus_url` | `LOGHUB_PROMETHEUS_URL` | `sudo loghub install` |
 | `tempo_url` | `LOGHUB_TEMPO_URL` | `sudo loghub install` |
 | `pyroscope_url` | `LOGHUB_PYROSCOPE_URL` | `sudo loghub install` |
+| `tenant_id` | `LOGHUB_TENANT_ID` | `sudo loghub install` (X-Scope-OrgID on all four destinations) |
+| `otlp_listen` | `LOGHUB_OTLP_LISTEN` | `sudo loghub install` (an IP or an interface such as `docker0`) |
+| `labels` (table) | `LOGHUB_LABELS` (`name=value` joined with commas) | `sudo loghub install` (static labels) |
+| `[[host.log_files]]` (`path`, `job`, `log_type`) | `LOGHUB_LOG_FILES` (entries joined with `;`) | `sudo loghub install` (extra log files) |
+| `take_over = true` | `LOGHUB_TAKE_OVER=true` | `sudo loghub install` (move conflicting configs aside) |
+
+What each one does, with a full example: [docs/alloy.md](alloy.md#options).
 
 `disabled_instrumentations` takes OpenTelemetry entry point names, which are not always the
 package name: `kafka-python` is `kafka`, `boto3sqs` is `boto3`.

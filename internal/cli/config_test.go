@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -38,6 +39,19 @@ loki_url = "https://loki.example/push"
 prometheus_url = "https://prom.example/write"
 tempo_url = "https://tempo.example"
 pyroscope_url = "https://pyro.example"
+tenant_id = "15"
+otlp_listen = "docker0"
+labels = { env = "test", company = "Walkover" }
+take_over = true
+
+[[host.log_files]]
+path = "/var/app/current/logs/app.log"
+job = "billing"
+
+[[host.log_files]]
+path = "/var/log/billing/*.err"
+job = "billing"
+log_type = "error"
 `
 
 func TestConfigAllSettings(t *testing.T) {
@@ -59,6 +73,11 @@ func TestConfigAllSettings(t *testing.T) {
 		"LOGHUB_PROMETHEUS_URL=https://prom.example/write",
 		"LOGHUB_TEMPO_URL=https://tempo.example",
 		"LOGHUB_PYROSCOPE_URL=https://pyro.example",
+		"LOGHUB_TENANT_ID=15",
+		"LOGHUB_OTLP_LISTEN=docker0",
+		"LOGHUB_LABELS=company=Walkover,env=test",
+		"LOGHUB_LOG_FILES=path=/var/app/current/logs/app.log,job=billing;path=/var/log/billing/*.err,job=billing,log_type=error",
+		"LOGHUB_TAKE_OVER=true",
 	)
 	if !slices.Equal(got, want) {
 		t.Fatalf("got  %q\nwant %q", got, want)
@@ -156,14 +175,14 @@ func TestConfigErrorExitsBeforeCommands(t *testing.T) {
 	}
 }
 
-// An unknown [host] key (added by a newer loghub) must not stop the app, only install.
+// An unknown [host] key (one a newer loghub adds) must not stop the app, only install.
 func TestConfigUnknownHostKey(t *testing.T) {
-	p := writeConfig(t, t.TempDir(), "service_name = \"api\"\n[host]\nloki_url = \"https://loki.example/push\"\ntenant_id = \"15\"\n")
+	p := writeConfig(t, t.TempDir(), "service_name = \"api\"\n[host]\nloki_url = \"https://loki.example/push\"\nfuture_setting = \"x\"\n")
 	env, hostErr, err := withConfig([]string{ConfigEnv + "=" + p})
 	if err != nil || !slices.Contains(env, "LOGHUB_LOKI_URL=https://loki.example/push") {
 		t.Fatalf("env %q err %v", env, err)
 	}
-	if hostErr == nil || !strings.Contains(hostErr.Error(), "unknown setting host.tenant_id") {
+	if hostErr == nil || !strings.Contains(hostErr.Error(), "unknown setting host.future_setting") {
 		t.Fatalf("hostErr %v", hostErr)
 	}
 
@@ -186,8 +205,45 @@ func TestConfigUnknownHostKey(t *testing.T) {
 	}
 	for _, args := range [][]string{{"install"}, {"install", "--dry-run"}} {
 		code, _, errOut := run(d, args...)
-		if code != 1 || installed || !strings.Contains(errOut, "unknown setting host.tenant_id") {
+		if code != 1 || installed || !strings.Contains(errOut, "unknown setting host.future_setting") {
 			t.Errorf("%v: code %d installed %v stderr %q", args, code, installed, errOut)
 		}
+	}
+}
+
+// The [host] settings reach alloy.Install through the env; a flag replaces them.
+func TestInstallOptions(t *testing.T) {
+	p := writeConfig(t, t.TempDir(), fullConfig)
+	var got alloy.Options
+	d := Deps{
+		Environ:      []string{ConfigEnv + "=" + p},
+		InstallAlloy: func(_ context.Context, o alloy.Options) (*alloy.Result, error) { got = o; return &alloy.Result{}, nil },
+	}
+	if code, _, errOut := run(d, "install"); code != 0 {
+		t.Fatalf("code %d: %s", code, errOut)
+	}
+	want := alloy.Pipeline{
+		TenantID: "15",
+		Listen:   "docker0",
+		Labels:   []string{"company=Walkover", "env=test"},
+		LogFiles: []string{"path=/var/app/current/logs/app.log,job=billing", "path=/var/log/billing/*.err,job=billing,log_type=error"},
+	}
+	if fmt.Sprint(got.Pipeline) != fmt.Sprint(want) || !got.TakeOver || got.InterfaceIP != nil {
+		t.Errorf("from file: %+v take-over %v", got.Pipeline, got.TakeOver)
+	}
+
+	_, _, _ = run(d, "install", "--tenant-id", "42", "--otlp-listen", "10.0.0.5", "--label", "env=prod", "--label", "product=MSG91",
+		"--log-file", "path=/x.log,job=x", "--take-over=false")
+	want = alloy.Pipeline{TenantID: "42", Listen: "10.0.0.5", Labels: []string{"env=prod", "product=MSG91"}, LogFiles: []string{"path=/x.log,job=x"}}
+	if fmt.Sprint(got.Pipeline) != fmt.Sprint(want) || got.TakeOver {
+		t.Errorf("flags: %+v take-over %v", got.Pipeline, got.TakeOver)
+	}
+
+	if _, out, _ := run(d, "install", "--help"); strings.Contains(out, "15") {
+		t.Errorf("--help shows the tenant:\n%s", out)
+	}
+	d.Environ = []string{"LOGHUB_TAKE_OVER=yes please"}
+	if code, _, errOut := run(d, "install"); code != 2 || !strings.Contains(errOut, `LOGHUB_TAKE_OVER="yes please" is not true or false`) {
+		t.Errorf("bad LOGHUB_TAKE_OVER: code %d %q", code, errOut)
 	}
 }

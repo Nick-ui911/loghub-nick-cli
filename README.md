@@ -28,7 +28,7 @@ start command.
 
 | Command | Where | What it does |
 |---|---|---|
-| `loghub install [--loki-url --prometheus-url --tempo-url --pyroscope-url] [--dry-run]` | EC2 host, as root | Install or reuse Alloy, then validate and apply the managed config, rolling back on failure. See [docs/alloy.md](docs/alloy.md). |
+| `loghub install [--loki-url --prometheus-url --tempo-url --pyroscope-url] [--tenant-id --otlp-listen --label --log-file --take-over] [--dry-run]` | EC2 host, as root | Install or reuse Alloy, then validate and apply the managed config, rolling back on failure. See [docs/alloy.md](docs/alloy.md#options). |
 | `loghub install python [--python PATH]` | image build | Install pinned OpenTelemetry packages and the approved instrumentors. See [docs/python.md](docs/python.md). |
 | `loghub run python -- <cmd> [args...]` | container start | Map `LOGHUB_*` to `OTEL_*`, then exec the command under `opentelemetry-instrument`. |
 | `loghub doctor` / `loghub doctor python` | host / container | Diagnostics. Exits 1 if any check fails. |

@@ -19,28 +19,93 @@ var testDest = Destinations{
 	PyroscopeURL:  "https://pyroscope.staging.test",
 }
 
+// testPipe sets every option, as for the MSG91 hosts.
+var testPipe = Pipeline{
+	TenantID: "15",
+	Listen:   "172.17.0.1",
+	Labels:   []string{"env=test", "company=Walkover", "product=MSG91", "service_type=api"},
+	LogFiles: []string{"path=/var/app/current/aws_inventory/logs/app.log,job=aws-inventory", "path=/var/log/app/*.err,job=aws-inventory,log_type=error"},
+}
+
 func TestRenderGolden(t *testing.T) {
-	got, err := Render(testDest)
+	for _, tc := range []struct {
+		golden string
+		p      Pipeline
+	}{{"loghub.alloy.golden", Pipeline{}}, {"loghub-options.alloy.golden", testPipe}} {
+		got, err := Render(testDest, tc.p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		golden := filepath.Join("testdata", tc.golden)
+		if *update {
+			if err := os.WriteFile(golden, got, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		want, err := os.ReadFile(golden)
+		if err != nil {
+			t.Fatalf("%v (run with -update to create)", err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("rendered config differs from %s; re-run with -update after checking it with `alloy fmt`/`alloy run`\n%s", golden, got)
+		}
+	}
+}
+
+func TestRenderOptions(t *testing.T) {
+	out, err := Render(testDest, Pipeline{TenantID: "15", Listen: "::1", Labels: []string{"cost=$5"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	golden := filepath.Join("testdata", "loghub.alloy.golden")
-	if *update {
-		if err := os.WriteFile(golden, got, 0o644); err != nil {
-			t.Fatal(err)
+	s := string(out)
+	if n := strings.Count(s, `"X-Scope-OrgID" = "15"`) + strings.Count(s, `tenant_id = "15"`); n != 4 {
+		t.Errorf("tenant on %d destinations, want 4", n)
+	}
+	for _, want := range []string{`endpoint = "[::1]:4317"`, `endpoint = "[::1]:4318"`, `replacement   = "$$5"`, `value  = "$5"`} {
+		if !strings.Contains(s, want) {
+			t.Errorf("config lacks %s", want)
 		}
 	}
-	want, err := os.ReadFile(golden)
-	if err != nil {
-		t.Fatalf("%v (run with -update to create)", err)
+	if _, err := Render(testDest, Pipeline{Listen: "docker0"}); err == nil {
+		t.Error("Render accepted an unresolved interface name")
 	}
-	if !bytes.Equal(got, want) {
-		t.Fatalf("rendered config differs from %s; re-run with -update after checking it with `alloy fmt`/`alloy run`\n%s", golden, got)
+	if def, _ := Render(testDest, Pipeline{}); strings.Contains(string(def), "X-Scope-OrgID") || strings.Contains(string(def), "tenant_id") || strings.Contains(string(def), "local.file_match") {
+		t.Error("default config has tenant or log file blocks")
+	}
+}
+
+func TestPipelineValidate(t *testing.T) {
+	if err := testPipe.Validate(); err != nil {
+		t.Fatalf("fixture rejected: %v", err)
+	}
+	for _, tc := range []struct {
+		p    Pipeline
+		want string
+	}{
+		{Pipeline{TenantID: "a b"}, "--tenant-id"},
+		{Pipeline{TenantID: strings.Repeat("x", 151)}, "--tenant-id"},
+		{Pipeline{Listen: "not an iface!"}, "--otlp-listen"},
+		{Pipeline{Labels: []string{"env"}}, "not name=value"},
+		{Pipeline{Labels: []string{"env="}}, "not name=value"},
+		{Pipeline{Labels: []string{"1env=x"}}, "must match"},
+		{Pipeline{Labels: []string{"__env=x"}}, "must match"},
+		{Pipeline{Labels: []string{"instance=x"}}, "set by loghub"},
+		{Pipeline{Labels: []string{"env=a", "env=b"}}, "given twice"},
+		{Pipeline{Labels: []string{"env=a,b"}}, "comma"},
+		{Pipeline{LogFiles: []string{"path=relative.log,job=a"}}, "absolute"},
+		{Pipeline{LogFiles: []string{"path=/a.log"}}, "needs job"},
+		{Pipeline{LogFiles: []string{"path=/a.log,job=a,level=x"}}, "unknown field \"level\""},
+		{Pipeline{LogFiles: []string{"path=/a.log,job=a", "path=/a.log,job=b"}}, "given twice"},
+	} {
+		err := tc.p.Validate()
+		if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "nothing was changed") {
+			t.Errorf("%+v: got %v, want %q", tc.p, err, tc.want)
+		}
 	}
 }
 
 func TestRenderContents(t *testing.T) {
-	out, err := Render(testDest)
+	out, err := Render(testDest, Pipeline{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,8 +124,8 @@ func TestRenderContents(t *testing.T) {
 		}
 	}
 	blocks := regexp.MustCompile(`(?m)^([a-z][\w.]*) "([^"]*)" \{`).FindAllStringSubmatch(s, -1)
-	if len(blocks) != 13 {
-		t.Errorf("got %d labelled components, want 13", len(blocks))
+	if len(blocks) != 19 {
+		t.Errorf("got %d labelled components, want 19", len(blocks))
 	}
 	for _, b := range blocks {
 		if !strings.HasPrefix(b[2], "loghub") {
@@ -79,7 +144,7 @@ func TestRenderContents(t *testing.T) {
 }
 
 func TestRenderRejectsInvalid(t *testing.T) {
-	if _, err := Render(Destinations{}); err == nil {
+	if _, err := Render(Destinations{}, Pipeline{}); err == nil {
 		t.Fatal("Render accepted empty destinations")
 	}
 }

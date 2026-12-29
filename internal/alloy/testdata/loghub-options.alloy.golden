@@ -1,0 +1,332 @@
+// Managed by loghub. Do not edit: `sudo loghub install` overwrites this file.
+// Every component label starts with "loghub" so it cannot collide with other
+// pipelines Alloy loads from the same directory.
+
+// ---- Write destinations ----------------------------------------------------
+// Each one sends the tenant as X-Scope-OrgID.
+
+loki.write "loghub" {
+	endpoint {
+		url       = "https://loki.staging.test/loki/api/v1/push"
+		tenant_id = "15"
+	}
+}
+
+prometheus.remote_write "loghub" {
+	endpoint {
+		url     = "https://prometheus.staging.test/api/v1/write"
+		headers = {"X-Scope-OrgID" = "15"}
+	}
+}
+
+// A bounded queue and capped retries, so a Tempo outage cannot grow memory.
+otelcol.exporter.otlphttp "loghub" {
+	client {
+		endpoint = "https://tempo.staging.test:4318"
+		headers  = {"X-Scope-OrgID" = "15"}
+	}
+
+	sending_queue {
+		queue_size = 32
+	}
+
+	retry_on_failure {
+		max_elapsed_time = "60s"
+	}
+}
+
+pyroscope.write "loghub" {
+	endpoint {
+		url     = "https://pyroscope.staging.test"
+		headers = {"X-Scope-OrgID" = "15"}
+	}
+}
+
+// ---- Docker containers (logs and CPU profiles) -------------------------------
+
+discovery.docker "loghub" {
+	host = "unix:///var/run/docker.sock"
+}
+
+// Container labels loghub.service / loghub.environment become service_name /
+// environment; the container name (without its leading "/") becomes container.
+discovery.relabel "loghub_containers" {
+	targets = discovery.docker.loghub.targets
+
+	rule {
+		source_labels = ["__meta_docker_container_label_loghub_service"]
+		target_label  = "service_name"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_label_loghub_environment"]
+		target_label  = "environment"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_name"]
+		regex         = "/(.*)"
+		target_label  = "container"
+	}
+
+	// pyroscope.ebpf matches processes to targets by container id.
+	rule {
+		source_labels = ["__meta_docker_container_id"]
+		target_label  = "__container_id__"
+	}
+}
+
+// ---- Logs: container stdout/stderr and log files -> Loki -----------------------------------
+
+loki.source.docker "loghub" {
+	host          = "unix:///var/run/docker.sock"
+	targets       = discovery.docker.loghub.targets
+	relabel_rules = discovery.relabel.loghub_containers.rules
+	forward_to    = [loki.relabel.loghub.receiver]
+}
+
+local.file_match "loghub_files" {
+	path_targets = [
+		{"__path__" = "/var/app/current/aws_inventory/logs/app.log", "job" = "aws-inventory"},
+		{"__path__" = "/var/log/app/*.err", "job" = "aws-inventory", "log_type" = "error"},
+	]
+}
+
+loki.source.file "loghub_files" {
+	targets    = local.file_match.loghub_files.targets
+	forward_to = [loki.relabel.loghub.receiver]
+}
+
+// instance (this host) and the static labels, only where a stream lacks them.
+loki.relabel "loghub" {
+	forward_to = [loki.write.loghub.receiver]
+
+	rule {
+		source_labels = ["instance"]
+		regex         = "^$"
+		target_label  = "instance"
+		replacement   = constants.hostname
+	}
+
+	rule {
+		source_labels = ["company"]
+		regex         = "^$"
+		target_label  = "company"
+		replacement   = "Walkover"
+	}
+
+	rule {
+		source_labels = ["env"]
+		regex         = "^$"
+		target_label  = "env"
+		replacement   = "test"
+	}
+
+	rule {
+		source_labels = ["product"]
+		regex         = "^$"
+		target_label  = "product"
+		replacement   = "MSG91"
+	}
+
+	rule {
+		source_labels = ["service_type"]
+		regex         = "^$"
+		target_label  = "service_type"
+		replacement   = "api"
+	}
+}
+
+// ---- Metrics: host metrics and app OTLP metrics -> Prometheus ---------------
+
+prometheus.exporter.unix "loghub" { }
+
+prometheus.scrape "loghub_host" {
+	targets    = prometheus.exporter.unix.loghub.targets
+	forward_to = [prometheus.relabel.loghub.receiver]
+}
+
+otelcol.exporter.prometheus "loghub" {
+	forward_to = [prometheus.relabel.loghub_app.receiver]
+}
+
+// App metrics arrive with instance = service.instance.id. Keep it as
+// service_instance_id (one series per process), then make instance this host.
+prometheus.relabel "loghub_app" {
+	forward_to = [prometheus.relabel.loghub.receiver]
+
+	rule {
+		source_labels = ["instance"]
+		regex         = "(.+)"
+		target_label  = "service_instance_id"
+	}
+
+	rule {
+		target_label = "instance"
+		replacement  = constants.hostname
+	}
+}
+
+// instance (this host) and the static labels, only where a series lacks them.
+prometheus.relabel "loghub" {
+	forward_to = [prometheus.remote_write.loghub.receiver]
+
+	rule {
+		source_labels = ["instance"]
+		regex         = "^$"
+		target_label  = "instance"
+		replacement   = constants.hostname
+	}
+
+	rule {
+		source_labels = ["company"]
+		regex         = "^$"
+		target_label  = "company"
+		replacement   = "Walkover"
+	}
+
+	rule {
+		source_labels = ["env"]
+		regex         = "^$"
+		target_label  = "env"
+		replacement   = "test"
+	}
+
+	rule {
+		source_labels = ["product"]
+		regex         = "^$"
+		target_label  = "product"
+		replacement   = "MSG91"
+	}
+
+	rule {
+		source_labels = ["service_type"]
+		regex         = "^$"
+		target_label  = "service_type"
+		replacement   = "api"
+	}
+}
+
+// ---- Traces: app OTLP -> Tempo (OTLP logs are not exported: apps log to stdout)
+
+otelcol.receiver.otlp "loghub" {
+	grpc {
+		endpoint = "172.17.0.1:4317"
+	}
+
+	http {
+		endpoint = "172.17.0.1:4318"
+	}
+
+	output {
+		metrics = [otelcol.processor.memory_limiter.loghub.input]
+		traces  = [otelcol.processor.memory_limiter.loghub.input]
+	}
+}
+
+// Refuses data before Alloy uses more than 20% of host memory (spikes: 4%).
+otelcol.processor.memory_limiter "loghub" {
+	check_interval         = "1s"
+	limit_percentage       = 20
+	spike_limit_percentage = 4
+
+	output {
+		metrics = [otelcol.processor.batch.loghub.input]
+		traces  = [otelcol.processor.attributes.loghub.input]
+	}
+}
+
+// Span attributes: instance (this host) and the static labels. "insert" never
+// overwrites an attribute the span already has.
+otelcol.processor.attributes "loghub" {
+	action {
+		key    = "instance"
+		value  = constants.hostname
+		action = "insert"
+	}
+
+	action {
+		key    = "company"
+		value  = "Walkover"
+		action = "insert"
+	}
+
+	action {
+		key    = "env"
+		value  = "test"
+		action = "insert"
+	}
+
+	action {
+		key    = "product"
+		value  = "MSG91"
+		action = "insert"
+	}
+
+	action {
+		key    = "service_type"
+		value  = "api"
+		action = "insert"
+	}
+
+	output {
+		traces = [otelcol.processor.batch.loghub.input]
+	}
+}
+
+otelcol.processor.batch "loghub" {
+	timeout         = "2s"
+	send_batch_size = 1024
+
+	output {
+		metrics = [otelcol.exporter.prometheus.loghub.input]
+		traces  = [otelcol.exporter.otlphttp.loghub.input]
+	}
+}
+
+// ---- CPU profiles: eBPF -> Pyroscope (needs root, see the systemd drop-in) ---
+
+// instance (this host) and the static labels, only where a target lacks them.
+discovery.relabel "loghub_profiles" {
+	targets = discovery.relabel.loghub_containers.output
+
+	rule {
+		source_labels = ["instance"]
+		regex         = "^$"
+		target_label  = "instance"
+		replacement   = constants.hostname
+	}
+
+	rule {
+		source_labels = ["company"]
+		regex         = "^$"
+		target_label  = "company"
+		replacement   = "Walkover"
+	}
+
+	rule {
+		source_labels = ["env"]
+		regex         = "^$"
+		target_label  = "env"
+		replacement   = "test"
+	}
+
+	rule {
+		source_labels = ["product"]
+		regex         = "^$"
+		target_label  = "product"
+		replacement   = "MSG91"
+	}
+
+	rule {
+		source_labels = ["service_type"]
+		regex         = "^$"
+		target_label  = "service_type"
+		replacement   = "api"
+	}
+}
+
+pyroscope.ebpf "loghub" {
+	targets    = discovery.relabel.loghub_profiles.output
+	forward_to = [pyroscope.write.loghub.receiver]
+}

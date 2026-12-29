@@ -30,30 +30,120 @@ file is touched. A URL is rejected when:
 
 The error names every bad destination, with its flag and environment variable.
 
+## Options
+
+Each option has a flag, an environment variable and a key under `[host]` in
+`loghub.toml`. A flag wins over the variable, which wins over the file. For the
+list options, one `--label` or `--log-file` flag replaces the whole list from the
+variable or the file.
+
+| Flag | Env | `[host]` key | What it does |
+|------|-----|--------------|--------------|
+| `--tenant-id 15` | `LOGHUB_TENANT_ID` | `tenant_id = "15"` | Sends `X-Scope-OrgID: 15` to all four destinations (`tenant_id` on `loki.write`, a header on the other three). Empty sends none. |
+| `--otlp-listen docker0` | `LOGHUB_OTLP_LISTEN` | `otlp_listen = "docker0"` | Where the OTLP receiver listens: an IP, or an interface name resolved to its IPv4 at install time. Empty (the default) is `0.0.0.0`. |
+| `--label env=test` (repeatable) | `LOGHUB_LABELS` (`a=1,b=2`) | `labels = { env = "test" }` | Static labels for metrics, logs, spans and profiles. |
+| `--log-file path=/x.log,job=x[,log_type=t]` (repeatable) | `LOGHUB_LOG_FILES` (entries separated by `;`) | `[[host.log_files]]` with `path`, `job`, `log_type` | Extra log files to tail, each with its own `job` and optional `log_type`. `path` may be a glob. |
+| `--take-over` | `LOGHUB_TAKE_OVER=true` | `take_over = true` | Moves existing configs that conflict with LogHub aside instead of stopping. See [Taking over](#taking-over-an-existing-config). |
+
+Rules the options are checked against (before anything happens, like the URLs):
+
+- tenant: at most 150 characters, no spaces, commas or control characters;
+- label names match `[a-zA-Z_][a-zA-Z0-9_]*`, do not start with `__`, appear once,
+  and are not `instance` or `service_instance_id` (loghub sets those); values
+  are not empty and contain no commas;
+- log files have an absolute `path` and a `job`, each path once.
+
+**Interface addresses.** `docker0` is resolved when install runs. If it does not
+exist (Docker not started), install prints a `WARNING`, listens on `0.0.0.0` for
+now, and binds `docker0` on the next run. With `docker0`, the systemd drop-in
+also orders Alloy after Docker (see below): Alloy cannot bind an address that
+does not exist yet, and its OTLP receiver exits instead of retrying.
+
+**How labels are added.** A static label is added only where the data does not
+already have it; nothing is overwritten. So a container's `environment` or
+`service_name` (from its `loghub.*` Docker labels) stays as it is, and `env`
+from `--label` is a separate label. `instance` is always this host's name. App
+OTLP metrics arrive with `instance` set to the app's `service.instance.id`; it is
+kept as `service_instance_id`, and `instance` becomes the host name.
+
+| Signal | Where the labels are added | Kind |
+|--------|----------------------------|------|
+| Metrics (host and app) | `prometheus.relabel "loghub"` | series labels |
+| Logs (containers and files) | `loki.relabel "loghub"` | stream labels |
+| Spans | `otelcol.processor.attributes "loghub"`, action `insert` | **span** attributes (`span.env` in TraceQL), not resource attributes |
+| Profiles | `discovery.relabel "loghub_profiles"` | profile labels |
+
+### Example: one EB host, everything set
+
+```sh
+sudo loghub install \
+  --loki-url       http://loghub.msg91.com:3100/loki/api/v1/push \
+  --prometheus-url http://loghub.msg91.com:9009/api/v1/push \
+  --tempo-url      http://loghub.msg91.com:4318 \
+  --pyroscope-url  http://loghub.msg91.com:4040 \
+  --tenant-id 15 \
+  --otlp-listen docker0 \
+  --label env=test --label company=Walkover --label product=MSG91 --label service_type=api \
+  --log-file path=/var/app/current/aws_inventory/logs/app.log,job=aws-inventory \
+  --take-over
+```
+
+The same in `loghub.toml`, run with `sudo LOGHUB_CONFIG=/path/to/loghub.toml loghub install`:
+
+```toml
+[host]
+loki_url       = "http://loghub.msg91.com:3100/loki/api/v1/push"
+prometheus_url = "http://loghub.msg91.com:9009/api/v1/push"
+tempo_url      = "http://loghub.msg91.com:4318"
+pyroscope_url  = "http://loghub.msg91.com:4040"
+tenant_id      = "15"
+otlp_listen    = "docker0"
+labels         = { env = "test", company = "Walkover", product = "MSG91", service_type = "api" }
+take_over      = true
+
+[[host.log_files]]
+path = "/var/app/current/aws_inventory/logs/app.log"
+job  = "aws-inventory"
+```
+
+Run it from the deploy hook on every deploy: with the same inputs, the second run
+reports "nothing to do" and does not restart Alloy.
+
 ## What the pipeline does
 
 All component labels start with `loghub`, so they cannot collide with other
 pipelines in the same Alloy. The four write components come first in the file.
 
 - **Logs**: `discovery.docker` (unix:///var/run/docker.sock), then
-  `discovery.relabel`, then `loki.source.docker`, then `loki.write`. The relabel
-  step maps container label `loghub.service` to `service_name`,
-  `loghub.environment` to `environment`, and the container name to `container`.
+  `discovery.relabel`, then `loki.source.docker`, then `loki.relabel`, then
+  `loki.write`. The first relabel step maps container label `loghub.service` to
+  `service_name`, `loghub.environment` to `environment`, and the container name
+  to `container`. With `--log-file`, `local.file_match` and `loki.source.file`
+  tail those files into the same `loki.relabel`.
 - **Metrics**: host metrics flow from `prometheus.exporter.unix` through
-  `prometheus.scrape` to `prometheus.remote_write`. App OTLP metrics go through
-  `otelcol.exporter.prometheus` to the same remote-write.
-- **Traces**: `otelcol.receiver.otlp` listens on gRPC `0.0.0.0:4317` and HTTP
-  `0.0.0.0:4318`, then `otelcol.processor.batch`, then `otelcol.exporter.otlphttp`
-  to Tempo. OTLP logs are not exported, because apps log to stdout, which the
-  docker pipeline already collects.
+  `prometheus.scrape` and `prometheus.relabel "loghub"` to
+  `prometheus.remote_write`. App OTLP metrics go through
+  `otelcol.exporter.prometheus` and `prometheus.relabel "loghub_app"`
+  (`instance` to `service_instance_id`, then `instance` = host name) into the same
+  path.
+- **Traces and app metrics**: `otelcol.receiver.otlp` listens on gRPC `:4317` and
+  HTTP `:4318` (on `0.0.0.0` unless `--otlp-listen` says otherwise), then
+  `otelcol.processor.memory_limiter` (refuses data above 20% of host memory,
+  spike limit 4%, checked every 1 s), then `otelcol.processor.attributes` (spans
+  only), then `otelcol.processor.batch` (2 s or 1024 items). Traces go to Tempo
+  through `otelcol.exporter.otlphttp` with a queue of 32 batches and retries
+  given up after 60 s. OTLP logs are not exported, because apps log to stdout,
+  which the docker pipeline already collects.
 - **CPU profiles**: `pyroscope.ebpf` profiles the docker containers, with the same
-  `service_name` and `environment` labels, and sends to `pyroscope.write`.
+  `service_name` and `environment` labels plus `instance` and the static labels
+  (`discovery.relabel "loghub_profiles"`), and sends to `pyroscope.write`.
 
 ## What install does, in order
 
 Nothing on the host changes until every pre-check passes.
 
-1. **Validate destinations** (see above).
+1. **Validate destinations and options** (see above), then resolve an interface
+   name given to `--otlp-listen`.
 2. **Check for root.** On a real host (`--root /`) a non-root user gets an error
    telling them to use `sudo`.
 3. **Detect the OS** from `/etc/os-release` (`ID`, then `ID_LIKE`). The apt
@@ -73,6 +163,8 @@ Nothing on the host changes until every pre-check passes.
    - On a fresh install, `CONFIG_FILE` points straight at
      `/etc/alloy/loghub.alloy`. The package's sample `config.alloy`, which
      writes to localhost:9090, is left on disk but not loaded.
+   - With `--take-over`, conflicts caused by one existing config file become a
+     plan to move that file aside (see below).
 6. **Install Alloy on a fresh host**, from Grafana's package repository:
    - apt: the key from `https://apt.grafana.com/gpg.key` goes to
      `/etc/apt/keyrings/grafana.gpg`, the repo line
@@ -90,8 +182,12 @@ Nothing on the host changes until every pre-check passes.
    drop-in already match, and the service is active and enabled, install
    reports "nothing to do" and does not restart (`Result.Changed=false`).
 9. **Activate**, in this order:
-   - Back up the managed config, the env file and the drop-in, in memory.
+   - Back up every file it will touch, in memory: the managed config, the env
+     file, the drop-in, and with `--take-over` each file it moves and its
+     `.loghub-disabled` copy.
    - Record `systemctl is-active alloy` and `systemctl is-enabled alloy`.
+   - With `--take-over`, write each `<file>.loghub-disabled` copy and then remove
+     `<file>`.
    - Write each file atomically (a hidden temp file, then rename). The order is
      config, then drop-in, then env file, so `CONFIG_FILE` only moves once the
      config exists.
@@ -126,6 +222,16 @@ loghub writes `/etc/systemd/system/alloy.service.d/loghub.conf`:
 User=root
 ```
 
+With `--otlp-listen docker0` it also has:
+
+```
+[Unit]
+After=docker.service
+Wants=docker.service
+```
+
+so after a reboot Alloy starts once Docker has created `docker0`.
+
 The packaged unit runs as the unprivileged `alloy` user. `pyroscope.ebpf` has to
 load eBPF programs, which needs root, and the docker pipelines read
 `/var/run/docker.sock`. Running Alloy as root gives it full access to the host,
@@ -152,15 +258,37 @@ changes nothing when any of these is true. Every conflict found is listed.
 
 Lines starting with `//` are ignored for rules 4 to 6. To resolve a conflict,
 edit the existing config by hand (or move the extra files away), then re-run
-`loghub install`.
+`loghub install`, or use `--take-over` for rules 3 to 7.
+
+### Taking over an existing config
+
+`--take-over` is opt-in; without it, the rules above stop install. With it, each
+file named by rules 3 to 7 is moved aside: its content is written to
+`<file>.loghub-disabled` (Alloy loads only `*.alloy` files) and the file is
+removed. Install prints the top-level blocks that stop loading with it, for
+example:
+
+```
+Taking over: /etc/alloy/config.alloy moves to /etc/alloy/config.alloy.loghub-disabled; these blocks stop loading: logging, otelcol.receiver.otlp "default"
+```
+
+Files that do not conflict keep loading. Rules 1 and 2 (the service setup)
+still stop install, because moving a file cannot fix them. On the next run there
+is nothing left to move, so it is a no-op. If whatever wrote the old config (an
+older deploy script) writes it again, the next run moves it aside again and
+restarts Alloy, so remove that script in the same change.
+
+An earlier `.loghub-disabled` copy of the same file is replaced; a failed
+activation restores it (see Rollback).
 
 ## Rollback
 
 If activation fails (a file write fails, a `systemctl` step fails, or Alloy does
 not stay active), loghub:
 
-1. Restores every file it had already written from the in-memory backup, and
-   deletes files that did not exist before.
+1. Restores every file it had already written or removed from the in-memory
+   backup, and deletes files that did not exist before. Files moved by
+   `--take-over` are back, and an earlier `.loghub-disabled` copy is restored.
 2. If it had already touched the service: runs `systemctl daemon-reload`,
    restores enabled/disabled, and restores the run state (`restart` if Alloy was
    active before, `stop` if it was not).
@@ -175,10 +303,12 @@ and keyring files stay in place if the package install fails.
 
 ## Dry run
 
-`loghub install --dry-run` prints the plan without changing anything: whether
-Alloy would be installed, the target paths and whether each would be created or
-updated, the new `CONFIG_FILE`, and any conflicts (conflicts still return an
-error). It runs only `systemctl list-unit-files` (when `alloy` is not on PATH)
+`loghub install --dry-run` prints the plan without changing anything: the OTLP
+listen address (and the interface it came from), whether a tenant is set (the
+value is masked as `*`), the labels, the extra log files, whether Alloy would be
+installed, the target paths and whether each would be created, updated or
+removed, the new `CONFIG_FILE`, what `--take-over` would move, and any conflicts
+(conflicts still return an error). It runs only `systemctl list-unit-files` (when `alloy` is not on PATH)
 and `alloy fmt` on a temp file. On a host without Alloy the `alloy fmt` check is
 skipped.
 
@@ -191,13 +321,21 @@ directory, else its parent. Without an env file it returns
 
 ## What has been verified
 
-- The rendered template (`internal/alloy/testdata/loghub.alloy.golden`, fixture
-  `.test` URLs) was checked with the official `grafana/alloy:v1.22.1` image:
+- The rendered template, without options (`testdata/loghub.alloy.golden`, 19
+  components) and with every option (`testdata/loghub-options.alloy.golden`, 21
+  components), was checked with the official `grafana/alloy:v1.22.1` image:
   - `alloy fmt` exits 0 and its output equals the file byte for byte.
-  - `alloy run` for about 15 s completes graph evaluation of all 13 `loghub`
-    components with no evaluation errors, and starts the OTLP gRPC (4317) and
-    HTTP (4318) servers. In the container, only runtime errors appear: no docker
+  - `alloy run` for about 15 s evaluates every `loghub` component with no
+    evaluation errors. In the container, only runtime errors appear: no docker
     socket, eBPF not permitted, no udev data.
+  - With `--network host` on the Docker VM, the receiver binds `172.17.0.1`
+    (docker0), accepts `POST /v1/traces` (HTTP 200), and refuses
+    `127.0.0.1:4318`. Without docker0 the receiver component exits, which is
+    why the drop-in orders Alloy after Docker.
+  - The `prometheus.exporter.unix` target already carries `instance` = host
+    name, so "add where missing" keeps it.
+  - A relabel probe showed the "add where missing" rule (`regex = "^$"`) keeps
+    an existing value and fills a missing one, with `$` kept literally.
   - A negative control (a misspelled attribute) is rejected by `alloy run` and
     accepted by `alloy fmt`, which is why fmt is only a syntax gate.
 - The install, conflict, rollback and dry-run logic is covered by unit tests,
@@ -209,5 +347,7 @@ Not yet verified:
 - Real systemd activation with the drop-in.
 - eBPF profiling on a real kernel.
 - Docker log collection.
-- Delivery to real Loki, Prometheus, Tempo and Pyroscope endpoints.
+- Delivery to real Loki, Prometheus, Tempo and Pyroscope endpoints, and that
+  they accept the tenant header.
+- The labels as they arrive in Loki, Prometheus, Tempo and Pyroscope.
 - Whether another process on the host already holds port 4317 or 4318.

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"slices"
 	"strings"
 
@@ -29,10 +30,19 @@ type fileConfig struct {
 	Disabled                 bool     `toml:"disabled"`
 	Python                   string   `toml:"python"`
 	Host                     struct {
-		LokiURL       string `toml:"loki_url"`
-		PrometheusURL string `toml:"prometheus_url"`
-		TempoURL      string `toml:"tempo_url"`
-		PyroscopeURL  string `toml:"pyroscope_url"`
+		LokiURL       string            `toml:"loki_url"`
+		PrometheusURL string            `toml:"prometheus_url"`
+		TempoURL      string            `toml:"tempo_url"`
+		PyroscopeURL  string            `toml:"pyroscope_url"`
+		TenantID      string            `toml:"tenant_id"`
+		OTLPListen    string            `toml:"otlp_listen"`
+		Labels        map[string]string `toml:"labels"`
+		LogFiles      []struct {
+			Path    string `toml:"path"`
+			Job     string `toml:"job"`
+			LogType string `toml:"log_type"`
+		} `toml:"log_files"`
+		TakeOver bool `toml:"take_over"`
 	} `toml:"host"`
 }
 
@@ -71,9 +81,23 @@ func withConfig(environ []string) (env []string, hostErr error, err error) {
 	if len(unknownHost) > 0 {
 		hostErr = fmt.Errorf("config %s: unknown setting %s (this loghub is older than the file; upgrade it)", path, strings.Join(unknownHost, ", "))
 	}
-	disabled := ""
+	disabled, takeOver := "", ""
 	if c.Disabled {
 		disabled = "true"
+	}
+	if c.Host.TakeOver {
+		takeOver = "true"
+	}
+	var labels, files []string
+	for _, k := range slices.Sorted(maps.Keys(c.Host.Labels)) {
+		labels = append(labels, k+"="+c.Host.Labels[k])
+	}
+	for _, f := range c.Host.LogFiles {
+		e := "path=" + f.Path + ",job=" + f.Job
+		if f.LogType != "" {
+			e += ",log_type=" + f.LogType
+		}
+		files = append(files, e)
 	}
 	out := slices.Clip(environ) // append must not write into the caller's array
 	for _, kv := range [][2]string{
@@ -88,6 +112,11 @@ func withConfig(environ []string) (env []string, hostErr error, err error) {
 		{"LOGHUB_PROMETHEUS_URL", c.Host.PrometheusURL},
 		{"LOGHUB_TEMPO_URL", c.Host.TempoURL},
 		{"LOGHUB_PYROSCOPE_URL", c.Host.PyroscopeURL},
+		{"LOGHUB_TENANT_ID", c.Host.TenantID},
+		{"LOGHUB_OTLP_LISTEN", c.Host.OTLPListen},
+		{"LOGHUB_LABELS", strings.Join(labels, ",")},
+		{"LOGHUB_LOG_FILES", strings.Join(files, ";")},
+		{"LOGHUB_TAKE_OVER", takeOver},
 	} {
 		if kv[1] != "" && doctor.Getenv(environ, kv[0]) == "" {
 			out = append(out, kv[0]+"="+kv[1])

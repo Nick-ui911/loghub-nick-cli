@@ -9,10 +9,14 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"text/template"
 
@@ -31,7 +35,8 @@ const defaultConfigDir = "/etc/alloy"
 //go:embed loghub.alloy.tmpl
 var templateText string
 
-var configTemplate = template.Must(template.New(ManagedConfigName).Option("missingkey=error").Parse(templateText))
+var configTemplate = template.Must(template.New(ManagedConfigName).Option("missingkey=error").
+	Funcs(template.FuncMap{"q": strconv.Quote}).Parse(templateText))
 
 // Destinations are the four write routes rendered into the managed Alloy config.
 type Destinations struct {
@@ -41,14 +46,25 @@ type Destinations struct {
 	PyroscopeURL  string // Pyroscope base URL, e.g. https://pyroscope.staging.test
 }
 
+// Pipeline holds the install options besides the destinations.
+type Pipeline struct {
+	TenantID string   // sent as X-Scope-OrgID to all four destinations; empty sends none
+	Listen   string   // OTLP receiver address: empty (0.0.0.0), an IP, or an interface such as docker0
+	Labels   []string // name=value, added to metrics, logs, spans and profiles that lack the label
+	LogFiles []string // path=/abs/file.log,job=name[,log_type=type]: extra log files to tail
+}
+
 // Options configures Install.
 type Options struct {
 	Runner       hostexec.Runner
 	Root         string // filesystem prefix for every host path; "/" on a real host
 	Destinations Destinations
-	DryRun       bool      // render and validate, report the plan, change nothing
-	Out          io.Writer // progress messages
-	Euid         int       // effective uid; root is required only when Root is "/"
+	Pipeline     Pipeline
+	TakeOver     bool                              // move conflicting existing configs aside instead of stopping
+	DryRun       bool                              // render and validate, report the plan, change nothing
+	Out          io.Writer                         // progress messages
+	Euid         int                               // effective uid; root is required only when Root is "/"
+	InterfaceIP  func(name string) (string, error) // resolves Pipeline.Listen interface names; nil uses InterfaceIPv4
 }
 
 // Result reports what Install did.
@@ -107,16 +123,151 @@ func checkURL(raw string) string {
 	return ""
 }
 
-// Render validates d and returns the managed config.
-func Render(d Destinations) ([]byte, error) {
+type label struct{ Name, Value string }
+
+// Replacement is Value for a relabel rule, where "$" starts a group reference.
+func (l label) Replacement() string { return strings.ReplaceAll(l.Value, "$", "$$") }
+
+type logFile struct{ Path, Job, LogType string }
+
+var (
+	labelNameRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+	ifaceNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$`)
+)
+
+// loghub sets these labels itself: instance is the host name, and app metrics keep
+// their own instance as service_instance_id.
+var reservedLabels = map[string]bool{"instance": true, "service_instance_id": true}
+
+func hasControl(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0
+}
+
+// Validate checks the options; Listen may still be an interface name.
+func (p Pipeline) Validate() error {
+	_, _, err := p.parse()
+	return err
+}
+
+// parse validates p and returns its labels (sorted by name) and log files.
+func (p Pipeline) parse() ([]label, []logFile, error) {
+	var bad []string
+	if t := p.TenantID; t != "" && (len(t) > 150 || strings.ContainsAny(t, " ,") || hasControl(t)) {
+		bad = append(bad, "tenant (--tenant-id / LOGHUB_TENANT_ID) must be at most 150 characters without spaces, commas or control characters")
+	}
+	if l := p.Listen; l != "" && net.ParseIP(l) == nil && !ifaceNameRe.MatchString(l) {
+		bad = append(bad, fmt.Sprintf("OTLP listen address (--otlp-listen / LOGHUB_OTLP_LISTEN) %q is neither an IP address nor an interface name such as docker0", l))
+	}
+	var labels []label
+	seen := map[string]bool{}
+	for _, raw := range p.Labels {
+		name, value, ok := strings.Cut(raw, "=")
+		switch {
+		case !ok || value == "":
+			bad = append(bad, fmt.Sprintf("label (--label / LOGHUB_LABELS) %q is not name=value", raw))
+		case !labelNameRe.MatchString(name) || strings.HasPrefix(name, "__"):
+			bad = append(bad, fmt.Sprintf("label name %q must match [a-zA-Z_][a-zA-Z0-9_]* and not start with __", name))
+		case reservedLabels[name]:
+			bad = append(bad, fmt.Sprintf("label %q is set by loghub (instance is the host name)", name))
+		case seen[name]:
+			bad = append(bad, fmt.Sprintf("label %q is given twice", name))
+		case hasControl(value) || strings.Contains(value, ","):
+			bad = append(bad, fmt.Sprintf("label %q value contains a comma or control characters", name))
+		default:
+			seen[name] = true
+			labels = append(labels, label{name, value})
+		}
+	}
+	sort.Slice(labels, func(i, j int) bool { return labels[i].Name < labels[j].Name })
+	var files []logFile
+	paths := map[string]bool{}
+	for _, raw := range p.LogFiles {
+		var f logFile
+		problem := ""
+		for _, part := range strings.Split(raw, ",") {
+			k, v, _ := strings.Cut(strings.TrimSpace(part), "=")
+			switch k {
+			case "path":
+				f.Path = v
+			case "job":
+				f.Job = v
+			case "log_type":
+				f.LogType = v
+			default:
+				problem = fmt.Sprintf("has the unknown field %q (use path, job, log_type)", k)
+			}
+		}
+		switch {
+		case problem != "":
+		case !path.IsAbs(f.Path):
+			problem = "needs path=/absolute/file.log"
+		case f.Job == "":
+			problem = "needs job=name"
+		case paths[f.Path]:
+			problem = "is given twice"
+		case hasControl(raw):
+			problem = "contains control characters"
+		}
+		if problem != "" {
+			bad = append(bad, fmt.Sprintf("log file (--log-file / LOGHUB_LOG_FILES) %q %s", raw, problem))
+			continue
+		}
+		paths[f.Path] = true
+		files = append(files, f)
+	}
+	if len(bad) > 0 {
+		return nil, nil, fmt.Errorf("invalid loghub install options, nothing was changed:\n  %s", strings.Join(bad, "\n  "))
+	}
+	return labels, files, nil
+}
+
+// Render validates d and p and returns the managed config. p.Listen must be
+// empty or an IP address here: Install resolves interface names first.
+func Render(d Destinations, p Pipeline) ([]byte, error) {
 	if err := d.Validate(); err != nil {
 		return nil, err
 	}
+	labels, files, err := p.parse()
+	if err != nil {
+		return nil, err
+	}
+	host := p.Listen
+	if host == "" {
+		host = "0.0.0.0"
+	}
+	if net.ParseIP(host) == nil {
+		return nil, fmt.Errorf("OTLP listen address %q is not an IP address; resolve the interface first", p.Listen)
+	}
+	data := struct {
+		Destinations
+		Tenant     string
+		GRPC, HTTP string
+		Labels     []label
+		LogFiles   []logFile
+	}{d, p.TenantID, net.JoinHostPort(host, "4317"), net.JoinHostPort(host, "4318"), labels, files}
 	var b bytes.Buffer
-	if err := configTemplate.Execute(&b, d); err != nil {
+	if err := configTemplate.Execute(&b, data); err != nil {
 		return nil, fmt.Errorf("rendering %s: %w", ManagedConfigName, err)
 	}
 	return b.Bytes(), nil
+}
+
+// InterfaceIPv4 returns the first IPv4 address of a network interface, e.g. docker0.
+func InterfaceIPv4(name string) (string, error) {
+	ifc, err := net.InterfaceByName(name)
+	if err != nil {
+		return "", err
+	}
+	addrs, err := ifc.Addrs()
+	if err != nil {
+		return "", err
+	}
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil {
+			return n.IP.String(), nil
+		}
+	}
+	return "", fmt.Errorf("interface %s has no IPv4 address", name)
 }
 
 // FindManagedConfig returns where the managed config lives on this host

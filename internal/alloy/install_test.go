@@ -236,7 +236,7 @@ func TestFreshInstall(t *testing.T) {
 				t.Errorf("result %+v", *res)
 			}
 			assertCalls(t, h.calls(), append(tc.install, activation...)...)
-			want, _ := Render(testDest)
+			want, _ := Render(testDest, Pipeline{})
 			if got := h.read("/etc/alloy/loghub.alloy"); got != string(want) {
 				t.Error("managed config differs from Render output")
 			}
@@ -535,4 +535,183 @@ func TestDryRunChangesNothing(t *testing.T) {
 		assertCalls(t, h.calls())
 		h.assertSnapshot(before)
 	})
+}
+
+func (h *fakeHost) installWith(mod func(*Options)) (*Result, error) {
+	o := Options{Runner: h.f, Root: h.root, Destinations: testDest, Out: &h.out}
+	mod(&o)
+	return Install(context.Background(), o)
+}
+
+func TestListenDocker0(t *testing.T) {
+	h := newFakeHost(t, "ID=ubuntu\n")
+	ip := func(name string) (string, error) {
+		if name != "docker0" {
+			t.Errorf("resolved %q", name)
+		}
+		return "172.17.0.1", nil
+	}
+	if _, err := h.installWith(func(o *Options) { o.Pipeline.Listen, o.InterfaceIP = "docker0", ip }); err != nil {
+		t.Fatal(err)
+	}
+	cfg := h.read("/etc/alloy/loghub.alloy")
+	if !strings.Contains(cfg, `endpoint = "172.17.0.1:4317"`) || !strings.Contains(cfg, `endpoint = "172.17.0.1:4318"`) || strings.Contains(cfg, "0.0.0.0") {
+		t.Errorf("receiver not bound to docker0:\n%s", cfg)
+	}
+	if got := h.read(dropInPath); !strings.Contains(got, "[Unit]\nAfter=docker.service\nWants=docker.service\n") || !strings.Contains(got, "[Service]\nUser=root\n") {
+		t.Errorf("drop-in %q", got)
+	}
+	if !strings.Contains(h.out.String(), "OTLP receiver: 172.17.0.1:4317 (gRPC) and 172.17.0.1:4318 (HTTP) (interface docker0)") {
+		t.Errorf("output:\n%s", h.out.String())
+	}
+}
+
+func TestListenDocker0MissingFallsBack(t *testing.T) {
+	h := newFakeHost(t, "ID=ubuntu\n")
+	missing := func(string) (string, error) { return "", errors.New("route ip+net: no such network interface") }
+	if _, err := h.installWith(func(o *Options) { o.Pipeline.Listen, o.InterfaceIP = "docker0", missing }); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(h.out.String(), "WARNING: cannot resolve the OTLP listen interface docker0 (route ip+net: no such network interface); the receiver listens on 0.0.0.0 instead") {
+		t.Errorf("no warning:\n%s", h.out.String())
+	}
+	if !strings.Contains(h.read("/etc/alloy/loghub.alloy"), `endpoint = "0.0.0.0:4318"`) {
+		t.Error("fallback is not 0.0.0.0")
+	}
+	if !strings.Contains(h.read(dropInPath), "After=docker.service") {
+		t.Error("drop-in lacks the docker ordering")
+	}
+	// Once docker0 exists, the next deploy binds it.
+	found := func(string) (string, error) { return "172.17.0.1", nil }
+	if res, err := h.installWith(func(o *Options) { o.Pipeline.Listen, o.InterfaceIP = "docker0", found }); err != nil || !res.Changed {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if !strings.Contains(h.read("/etc/alloy/loghub.alloy"), `endpoint = "172.17.0.1:4318"`) {
+		t.Error("second run did not bind docker0")
+	}
+}
+
+func TestOptionsRepeatIsNoop(t *testing.T) {
+	h := newFakeHost(t, "ID=ubuntu\n")
+	set := func(o *Options) {
+		o.Pipeline = testPipe
+		o.Pipeline.Listen = "docker0"
+		o.InterfaceIP = func(string) (string, error) { return "172.17.0.1", nil }
+		o.TakeOver = true
+	}
+	if _, err := h.installWith(set); err != nil {
+		t.Fatal(err)
+	}
+	before, n := h.snapshot(), len(h.f.Calls())
+	res, err := h.installWith(set)
+	if err != nil || res.Changed {
+		t.Fatalf("%+v %v", res, err)
+	}
+	assertCalls(t, h.calls()[n:], "alloy fmt <tmp>", "systemctl is-active alloy", "systemctl is-enabled alloy")
+	h.assertSnapshot(before)
+}
+
+const handReceiver = "logging {\n\tlevel = \"info\"\n}\n\notelcol.receiver.otlp \"default\" {\n\thttp {\n\t\tendpoint = \"172.17.0.1:4318\"\n\t}\n}\n"
+
+func TestTakeOver(t *testing.T) {
+	t.Run("file config with an OTLP receiver", func(t *testing.T) {
+		h := newFakeHost(t, "ID=ubuntu\n").existing("CONFIG_FILE=\"/etc/alloy/config.alloy\"\n", map[string]string{
+			"/etc/alloy/config.alloy": handReceiver,
+			"/etc/alloy/extra.alloy":  sampleConfig, // would start loading with the directory
+		})
+		if _, err := h.install(); err == nil || !strings.Contains(err.Error(), "re-run with --take-over") {
+			t.Fatalf("without --take-over: %v", err)
+		}
+		res, err := h.installWith(func(o *Options) { o.TakeOver = true })
+		if err != nil || !res.Changed {
+			t.Fatalf("%+v %v", res, err)
+		}
+		for _, f := range []string{"/etc/alloy/config.alloy", "/etc/alloy/extra.alloy"} {
+			if h.exists(f) {
+				t.Errorf("%s still loads", f)
+			}
+		}
+		if h.read("/etc/alloy/config.alloy.loghub-disabled") != handReceiver || h.read("/etc/alloy/extra.alloy.loghub-disabled") != sampleConfig {
+			t.Error("moved copies differ from the originals")
+		}
+		if h.read(envFileApt) != "CONFIG_FILE=\"/etc/alloy\"\n" {
+			t.Errorf("env %q", h.read(envFileApt))
+		}
+		if !strings.Contains(h.out.String(), "Taking over: /etc/alloy/config.alloy moves to /etc/alloy/config.alloy.loghub-disabled; these blocks stop loading: logging, otelcol.receiver.otlp \"default\"") {
+			t.Errorf("output:\n%s", h.out.String())
+		}
+		// The next deploy finds nothing to take over and changes nothing.
+		n := len(h.f.Calls())
+		if res, err := h.installWith(func(o *Options) { o.TakeOver = true }); err != nil || res.Changed {
+			t.Fatalf("repeat: %+v %v", res, err)
+		}
+		assertCalls(t, h.calls()[n:], "alloy fmt <tmp>", "systemctl is-active alloy", "systemctl is-enabled alloy")
+	})
+	t.Run("unmanaged loghub.alloy", func(t *testing.T) {
+		h := newFakeHost(t, "ID=ubuntu\n").existing("CONFIG_FILE=/etc/alloy\n", map[string]string{"/etc/alloy/loghub.alloy": "// hand written\n"})
+		if _, err := h.installWith(func(o *Options) { o.TakeOver = true }); err != nil {
+			t.Fatal(err)
+		}
+		if h.read("/etc/alloy/loghub.alloy.loghub-disabled") != "// hand written\n" || !strings.HasPrefix(h.read("/etc/alloy/loghub.alloy"), managedMarker) {
+			t.Error("unmanaged loghub.alloy not moved aside and replaced")
+		}
+	})
+	t.Run("failed activation restores the moved file", func(t *testing.T) {
+		h := newFakeHost(t, "ID=ubuntu\n").existing("CONFIG_FILE=/etc/alloy\n", map[string]string{
+			"/etc/alloy/config.alloy":                 handReceiver,
+			"/etc/alloy/config.alloy.loghub-disabled": "// copy from an earlier take-over\n",
+		})
+		h.failStartWith = testDest.LokiURL
+		before := h.snapshot()
+		_, err := h.installWith(func(o *Options) { o.TakeOver = true })
+		if err == nil || !strings.Contains(err.Error(), "rolled back") {
+			t.Fatalf("got %v", err)
+		}
+		h.assertSnapshot(before) // config.alloy back, earlier copy kept, loghub.alloy gone
+		if !h.active || !h.enabled {
+			t.Error("service not restored")
+		}
+	})
+	t.Run("service setup conflicts still stop it", func(t *testing.T) {
+		h := newFakeHost(t, "ID=ubuntu\n").existing("CUSTOM_ARGS=\"\"\n", nil)
+		before := h.snapshot()
+		_, err := h.installWith(func(o *Options) { o.TakeOver = true })
+		if err == nil || !strings.Contains(err.Error(), "does not set CONFIG_FILE") || strings.Contains(err.Error(), "--take-over") {
+			t.Fatalf("got %v", err)
+		}
+		h.assertSnapshot(before)
+	})
+}
+
+func TestDryRunShowsOptions(t *testing.T) {
+	h := newFakeHost(t, "ID=ubuntu\n").existing("CONFIG_FILE=/etc/alloy\n", map[string]string{"/etc/alloy/config.alloy": handReceiver})
+	before := h.snapshot()
+	_, err := h.installWith(func(o *Options) {
+		o.Pipeline = testPipe
+		o.Pipeline.Listen = "docker0"
+		o.InterfaceIP = func(string) (string, error) { return "172.17.0.1", nil }
+		o.TakeOver, o.DryRun = true, true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.assertSnapshot(before)
+	out := h.out.String()
+	for _, want := range []string{
+		"OTLP receiver: 172.17.0.1:4317 (gRPC) and 172.17.0.1:4318 (HTTP) (interface docker0)",
+		"Tenant header: X-Scope-OrgID ** (2 characters, hidden) on Loki, Prometheus, Tempo and Pyroscope",
+		"Labels added where missing: instance=<host name>, company=Walkover, env=test, product=MSG91, service_type=api",
+		"Extra log file: /var/app/current/aws_inventory/logs/app.log (job=aws-inventory)",
+		"Extra log file: /var/log/app/*.err (job=aws-inventory, log_type=error)",
+		"/etc/alloy/config.alloy: would remove (take-over; its copy is /etc/alloy/config.alloy.loghub-disabled)",
+		"/etc/systemd/system/alloy.service.d/loghub.conf: would create",
+		"Take over: /etc/alloy/config.alloy moves to",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("plan lacks %q", want)
+		}
+	}
+	if strings.Contains(out, "OrgID 15") || strings.Contains(out, `"15"`) {
+		t.Errorf("tenant printed:\n%s", out)
+	}
 }

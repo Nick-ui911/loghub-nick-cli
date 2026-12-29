@@ -3,28 +3,52 @@
 // pipelines Alloy loads from the same directory.
 
 // ---- Write destinations ----------------------------------------------------
+{{- if .Tenant}}
+// Each one sends the tenant as X-Scope-OrgID.
+{{- end}}
 
 loki.write "loghub" {
 	endpoint {
-		url = {{printf "%q" .LokiURL}}
+		url{{if .Tenant}}      {{end}} = {{q .LokiURL}}
+{{- if .Tenant}}
+		tenant_id = {{q .Tenant}}
+{{- end}}
 	}
 }
 
 prometheus.remote_write "loghub" {
 	endpoint {
-		url = {{printf "%q" .PrometheusURL}}
+		url{{if .Tenant}}    {{end}} = {{q .PrometheusURL}}
+{{- if .Tenant}}
+		headers = {"X-Scope-OrgID" = {{q .Tenant}}}
+{{- end}}
 	}
 }
 
+// A bounded queue and capped retries, so a Tempo outage cannot grow memory.
 otelcol.exporter.otlphttp "loghub" {
 	client {
-		endpoint = {{printf "%q" .TempoURL}}
+		endpoint = {{q .TempoURL}}
+{{- if .Tenant}}
+		headers  = {"X-Scope-OrgID" = {{q .Tenant}}}
+{{- end}}
+	}
+
+	sending_queue {
+		queue_size = 32
+	}
+
+	retry_on_failure {
+		max_elapsed_time = "60s"
 	}
 }
 
 pyroscope.write "loghub" {
 	endpoint {
-		url = {{printf "%q" .PyroscopeURL}}
+		url{{if .Tenant}}    {{end}} = {{q .PyroscopeURL}}
+{{- if .Tenant}}
+		headers = {"X-Scope-OrgID" = {{q .Tenant}}}
+{{- end}}
 	}
 }
 
@@ -62,13 +86,49 @@ discovery.relabel "loghub_containers" {
 	}
 }
 
-// ---- Logs: container stdout/stderr -> Loki -----------------------------------
+// ---- Logs: container stdout/stderr{{if .LogFiles}} and log files{{end}} -> Loki -----------------------------------
 
 loki.source.docker "loghub" {
 	host          = "unix:///var/run/docker.sock"
 	targets       = discovery.docker.loghub.targets
 	relabel_rules = discovery.relabel.loghub_containers.rules
-	forward_to    = [loki.write.loghub.receiver]
+	forward_to    = [loki.relabel.loghub.receiver]
+}
+{{- if .LogFiles}}
+
+local.file_match "loghub_files" {
+	path_targets = [
+{{- range .LogFiles}}
+		{"__path__" = {{q .Path}}, "job" = {{q .Job}}{{if .LogType}}, "log_type" = {{q .LogType}}{{end}}},
+{{- end}}
+	]
+}
+
+loki.source.file "loghub_files" {
+	targets    = local.file_match.loghub_files.targets
+	forward_to = [loki.relabel.loghub.receiver]
+}
+{{- end}}
+
+// instance (this host){{if .Labels}} and the static labels{{end}}, only where a stream lacks them.
+loki.relabel "loghub" {
+	forward_to = [loki.write.loghub.receiver]
+
+	rule {
+		source_labels = ["instance"]
+		regex         = "^$"
+		target_label  = "instance"
+		replacement   = constants.hostname
+	}
+{{- range .Labels}}
+
+	rule {
+		source_labels = [{{q .Name}}]
+		regex         = "^$"
+		target_label  = {{q .Name}}
+		replacement   = {{q .Replacement}}
+	}
+{{- end}}
 }
 
 // ---- Metrics: host metrics and app OTLP metrics -> Prometheus ---------------
@@ -77,39 +137,136 @@ prometheus.exporter.unix "loghub" { }
 
 prometheus.scrape "loghub_host" {
 	targets    = prometheus.exporter.unix.loghub.targets
-	forward_to = [prometheus.remote_write.loghub.receiver]
+	forward_to = [prometheus.relabel.loghub.receiver]
 }
 
 otelcol.exporter.prometheus "loghub" {
+	forward_to = [prometheus.relabel.loghub_app.receiver]
+}
+
+// App metrics arrive with instance = service.instance.id. Keep it as
+// service_instance_id (one series per process), then make instance this host.
+prometheus.relabel "loghub_app" {
+	forward_to = [prometheus.relabel.loghub.receiver]
+
+	rule {
+		source_labels = ["instance"]
+		regex         = "(.+)"
+		target_label  = "service_instance_id"
+	}
+
+	rule {
+		target_label = "instance"
+		replacement  = constants.hostname
+	}
+}
+
+// instance (this host){{if .Labels}} and the static labels{{end}}, only where a series lacks them.
+prometheus.relabel "loghub" {
 	forward_to = [prometheus.remote_write.loghub.receiver]
+
+	rule {
+		source_labels = ["instance"]
+		regex         = "^$"
+		target_label  = "instance"
+		replacement   = constants.hostname
+	}
+{{- range .Labels}}
+
+	rule {
+		source_labels = [{{q .Name}}]
+		regex         = "^$"
+		target_label  = {{q .Name}}
+		replacement   = {{q .Replacement}}
+	}
+{{- end}}
 }
 
 // ---- Traces: app OTLP -> Tempo (OTLP logs are not exported: apps log to stdout)
 
 otelcol.receiver.otlp "loghub" {
 	grpc {
-		endpoint = "0.0.0.0:4317"
+		endpoint = {{q .GRPC}}
 	}
 
 	http {
-		endpoint = "0.0.0.0:4318"
+		endpoint = {{q .HTTP}}
 	}
 
 	output {
-		metrics = [otelcol.exporter.prometheus.loghub.input]
-		traces  = [otelcol.processor.batch.loghub.input]
+		metrics = [otelcol.processor.memory_limiter.loghub.input]
+		traces  = [otelcol.processor.memory_limiter.loghub.input]
+	}
+}
+
+// Refuses data before Alloy uses more than 20% of host memory (spikes: 4%).
+otelcol.processor.memory_limiter "loghub" {
+	check_interval         = "1s"
+	limit_percentage       = 20
+	spike_limit_percentage = 4
+
+	output {
+		metrics = [otelcol.processor.batch.loghub.input]
+		traces  = [otelcol.processor.attributes.loghub.input]
+	}
+}
+
+// Span attributes: instance (this host){{if .Labels}} and the static labels{{end}}. "insert" never
+// overwrites an attribute the span already has.
+otelcol.processor.attributes "loghub" {
+	action {
+		key    = "instance"
+		value  = constants.hostname
+		action = "insert"
+	}
+{{- range .Labels}}
+
+	action {
+		key    = {{q .Name}}
+		value  = {{q .Value}}
+		action = "insert"
+	}
+{{- end}}
+
+	output {
+		traces = [otelcol.processor.batch.loghub.input]
 	}
 }
 
 otelcol.processor.batch "loghub" {
+	timeout         = "2s"
+	send_batch_size = 1024
+
 	output {
-		traces = [otelcol.exporter.otlphttp.loghub.input]
+		metrics = [otelcol.exporter.prometheus.loghub.input]
+		traces  = [otelcol.exporter.otlphttp.loghub.input]
 	}
 }
 
 // ---- CPU profiles: eBPF -> Pyroscope (needs root, see the systemd drop-in) ---
 
+// instance (this host){{if .Labels}} and the static labels{{end}}, only where a target lacks them.
+discovery.relabel "loghub_profiles" {
+	targets = discovery.relabel.loghub_containers.output
+
+	rule {
+		source_labels = ["instance"]
+		regex         = "^$"
+		target_label  = "instance"
+		replacement   = constants.hostname
+	}
+{{- range .Labels}}
+
+	rule {
+		source_labels = [{{q .Name}}]
+		regex         = "^$"
+		target_label  = {{q .Name}}
+		replacement   = {{q .Replacement}}
+	}
+{{- end}}
+}
+
 pyroscope.ebpf "loghub" {
-	targets    = discovery.relabel.loghub_containers.output
+	targets    = discovery.relabel.loghub_profiles.output
 	forward_to = [pyroscope.write.loghub.receiver]
 }

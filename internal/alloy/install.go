@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -27,6 +29,13 @@ const (
 	dropInContent = "# Managed by loghub: pyroscope.ebpf needs root to load eBPF programs, and the\n" +
 		"# docker log/profile pipelines read /var/run/docker.sock.\n" +
 		"[Service]\nUser=root\n"
+
+	// Added when the OTLP receiver binds docker0, which Docker creates when it starts.
+	dropInDocker = "\n# The OTLP receiver binds docker0, which exists only once Docker has started.\n" +
+		"[Unit]\nAfter=docker.service\nWants=docker.service\n"
+
+	// --take-over moves a conflicting config here; Alloy only loads *.alloy files.
+	disabledSuffix = ".loghub-disabled"
 
 	aptKeyURL   = "https://apt.grafana.com/gpg.key"
 	aptKeyring  = "/etc/apt/keyrings/grafana.gpg"
@@ -49,19 +58,52 @@ type target struct {
 	envOld     []byte
 	managed    string // host path of the managed config
 	configFile string // desired CONFIG_FILE
-	conflicts  []string
+	dropIn     []byte
+	conflicts  []setupConflict
+	disabled   []change // --take-over: copies to *.loghub-disabled and removals, in that order
 }
 
-// change is one host file Install wants to hold exactly data.
+// setupConflict is one reason the existing setup cannot be reused. file names the
+// existing config that --take-over may move aside; empty means it cannot.
+type setupConflict struct{ msg, file string }
+
+// change is one host file Install wants to hold exactly data, or to remove.
 type change struct {
-	path string
-	data []byte
+	path   string
+	data   []byte
+	remove bool
 }
 
 // Install detects or installs Alloy, renders and validates the managed config,
 // applies it idempotently and rolls back on failed activation.
 func Install(ctx context.Context, opts Options) (*Result, error) {
-	cfg, err := Render(opts.Destinations) // validates before anything else happens
+	// Validate before anything else happens.
+	if err := opts.Destinations.Validate(); err != nil {
+		return nil, err
+	}
+	if err := opts.Pipeline.Validate(); err != nil {
+		return nil, err
+	}
+	out := opts.Out
+	if out == nil {
+		out = io.Discard
+	}
+	p, listenFrom := opts.Pipeline, ""
+	if p.Listen != "" && net.ParseIP(p.Listen) == nil {
+		lookup := opts.InterfaceIP
+		if lookup == nil {
+			lookup = InterfaceIPv4
+		}
+		ip, err := lookup(p.Listen)
+		if err != nil {
+			fmt.Fprintf(out, "WARNING: cannot resolve the OTLP listen interface %s (%v); the receiver listens on 0.0.0.0 instead. Start it (for docker0: start Docker) and re-run loghub install.\n", p.Listen, err)
+			ip = "0.0.0.0"
+		} else {
+			listenFrom = " (interface " + p.Listen + ")"
+		}
+		p.Listen = ip
+	}
+	cfg, err := Render(opts.Destinations, p)
 	if err != nil {
 		return nil, err
 	}
@@ -71,9 +113,9 @@ func Install(ctx context.Context, opts Options) (*Result, error) {
 	if opts.Root == "/" && opts.Euid != 0 {
 		return nil, errors.New("loghub install changes system packages, /etc and the alloy service: re-run it as root, e.g. `sudo loghub install ...`")
 	}
-	out := opts.Out
-	if out == nil {
-		out = io.Discard
+	dropIn := dropInContent
+	if opts.Pipeline.Listen == "docker0" {
+		dropIn += dropInDocker
 	}
 	h := &host{root: opts.Root, r: opts.Runner}
 	run := func(name string, args ...string) ([]byte, error) { return h.r.Run(ctx, name, args...) }
@@ -87,13 +129,17 @@ func Install(ctx context.Context, opts Options) (*Result, error) {
 		envPath = envFileRPM
 	}
 	installed := h.alloyInstalled(run)
-	t, err := h.target(envPath, !installed)
+	t, err := h.target(envPath, !installed, opts.TakeOver)
 	if err != nil {
 		return nil, err
 	}
+	t.dropIn = []byte(dropIn)
 	if opts.DryRun {
+		fmt.Fprintln(out, "Dry run: nothing will be changed.")
+		describe(out, p, listenFrom, opts.TakeOver)
 		return h.dryRun(out, run, pkg, installed, t, cfg)
 	}
+	describe(out, p, listenFrom, opts.TakeOver)
 	if err := conflictErr(t); err != nil {
 		return nil, err
 	}
@@ -105,9 +151,10 @@ func Install(ctx context.Context, opts Options) (*Result, error) {
 		}
 		res.AlloyInstalled = true
 		// Re-read the env file the package just created.
-		if t, err = h.target(envPath, true); err != nil {
+		if t, err = h.target(envPath, true, opts.TakeOver); err != nil {
 			return nil, err
 		}
+		t.dropIn = []byte(dropIn)
 		if err := conflictErr(t); err != nil {
 			return nil, err
 		}
@@ -130,6 +177,7 @@ func Install(ctx context.Context, opts Options) (*Result, error) {
 		return res, nil
 	}
 	res.Changed = true
+	reportDisabled(out, t.disabled, "Taking over: ")
 	if err := h.activate(run, changes, wasActive, wasEnabled); err != nil {
 		return res, err
 	}
@@ -174,8 +222,11 @@ var (
 // fresh install CONFIG_FILE points straight at the managed file, so the
 // package's sample config (which writes to localhost:9090) is not loaded.
 // Conflicts are recorded, not returned, so dry-run can print them.
-func (h *host) target(envPath string, fresh bool) (*target, error) {
+func (h *host) target(envPath string, fresh, takeOver bool) (*target, error) {
 	t := &target{envPath: envPath}
+	if takeOver {
+		defer h.takeOver(t)
+	}
 	env, err := os.ReadFile(h.path(envPath))
 	envExists := err == nil
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -183,7 +234,12 @@ func (h *host) target(envPath string, fresh bool) (*target, error) {
 	}
 	t.envOld = env
 	cur, hasCF := envValue(env, "CONFIG_FILE")
-	conflict := func(format string, a ...any) { t.conflicts = append(t.conflicts, fmt.Sprintf(format, a...)) }
+	conflict := func(format string, a ...any) {
+		t.conflicts = append(t.conflicts, setupConflict{msg: fmt.Sprintf(format, a...)})
+	}
+	fileConflict := func(file, format string, a ...any) {
+		t.conflicts = append(t.conflicts, setupConflict{fmt.Sprintf(format, a...), file})
+	}
 
 	if fresh {
 		dir := defaultConfigDir
@@ -192,7 +248,7 @@ func (h *host) target(envPath string, fresh bool) (*target, error) {
 		}
 		t.managed = path.Join(dir, ManagedConfigName)
 		t.configFile = t.managed
-		h.checkManagedFile(t, conflict)
+		h.checkManagedFile(t, fileConflict)
 		return t, nil
 	}
 
@@ -231,7 +287,7 @@ func (h *host) target(envPath string, fresh bool) (*target, error) {
 			loaded = []string{cur}
 			for _, f := range h.alloyFiles(dir) {
 				if f != cur && f != t.managed {
-					conflict("%s would start loading once CONFIG_FILE switches from %s to the directory %s", f, cur, dir)
+					fileConflict(f, "%s would start loading once CONFIG_FILE switches from %s to the directory %s", f, cur, dir)
 				}
 			}
 		}
@@ -244,24 +300,99 @@ func (h *host) target(envPath string, fresh bool) (*target, error) {
 		}
 		code := stripLineComments(data)
 		if otlpReceiverRe.Match(code) {
-			conflict("%s already declares otelcol.receiver.otlp", f)
+			fileConflict(f, "%s already declares otelcol.receiver.otlp", f)
 		}
 		if otlpPortRe.Match(code) {
-			conflict("%s references OTLP port 4317 or 4318, which the LogHub receiver binds", f)
+			fileConflict(f, "%s references OTLP port 4317 or 4318, which the LogHub receiver binds", f)
 		}
 		for _, m := range loghubLabelRe.FindAllSubmatch(code, -1) {
-			conflict("%s uses the component label %q; labels starting with \"loghub\" are reserved", f, m[1])
+			fileConflict(f, "%s uses the component label %q; labels starting with \"loghub\" are reserved", f, m[1])
 		}
 	}
-	h.checkManagedFile(t, conflict)
+	h.checkManagedFile(t, fileConflict)
 	return t, nil
 }
 
 // checkManagedFile refuses to overwrite a loghub.alloy that loghub did not write.
-func (h *host) checkManagedFile(t *target, conflict func(string, ...any)) {
+func (h *host) checkManagedFile(t *target, fileConflict func(string, string, ...any)) {
 	data, err := os.ReadFile(h.path(t.managed))
 	if err == nil && !bytes.HasPrefix(data, []byte(managedMarker)) {
-		conflict("%s exists but was not written by loghub", t.managed)
+		fileConflict(t.managed, "%s exists but was not written by loghub", t.managed)
+	}
+}
+
+// takeOver turns every conflict caused by one existing config file into moving
+// that file to <file>.loghub-disabled. Conflicts in the service setup stay.
+func (h *host) takeOver(t *target) {
+	kept := t.conflicts[:0]
+	seen := map[string]bool{}
+	for _, c := range t.conflicts {
+		if c.file == "" {
+			kept = append(kept, c)
+			continue
+		}
+		if seen[c.file] {
+			continue
+		}
+		seen[c.file] = true
+		data, err := os.ReadFile(h.path(c.file))
+		if err != nil {
+			kept = append(kept, setupConflict{msg: fmt.Sprintf("cannot read %s to move it aside: %v", c.file, err)})
+			continue
+		}
+		t.disabled = append(t.disabled, change{path: c.file + disabledSuffix, data: data}, change{path: c.file, remove: true})
+	}
+	t.conflicts = kept
+}
+
+var topBlockRe = regexp.MustCompile(`(?m)^([a-z][\w.]*)(\s+"[^"]*")?\s*\{`)
+
+// reportDisabled names each config --take-over moves aside and the components
+// that stop loading with it, so nothing is dropped silently.
+func reportDisabled(out io.Writer, disabled []change, prefix string) {
+	for _, c := range disabled {
+		if c.remove {
+			continue
+		}
+		var blocks []string
+		for _, m := range topBlockRe.FindAllSubmatch(stripLineComments(c.data), -1) {
+			blocks = append(blocks, string(m[1])+string(m[2]))
+		}
+		fmt.Fprintf(out, "%s%s moves to %s; these blocks stop loading: %s\n",
+			prefix, strings.TrimSuffix(c.path, disabledSuffix), c.path, strings.Join(blocks, ", "))
+	}
+}
+
+// describe prints the pipeline options, with the tenant hidden.
+func describe(out io.Writer, p Pipeline, listenFrom string, takeOver bool) {
+	host := p.Listen
+	if host == "" {
+		host = "0.0.0.0"
+	}
+	fmt.Fprintf(out, "OTLP receiver: %s (gRPC) and %s (HTTP)%s\n", net.JoinHostPort(host, "4317"), net.JoinHostPort(host, "4318"), listenFrom)
+	if p.TenantID == "" {
+		fmt.Fprintln(out, "Tenant header: none")
+	} else {
+		fmt.Fprintf(out, "Tenant header: X-Scope-OrgID %s (%d characters, hidden) on Loki, Prometheus, Tempo and Pyroscope\n", strings.Repeat("*", len(p.TenantID)), len(p.TenantID))
+	}
+	labels, files, _ := p.parse() // already validated
+	parts := []string{"instance=<host name>"}
+	for _, l := range labels {
+		parts = append(parts, l.Name+"="+l.Value)
+	}
+	fmt.Fprintf(out, "Labels added where missing: %s\n", strings.Join(parts, ", "))
+	if len(files) == 0 {
+		fmt.Fprintln(out, "Extra log files: none")
+	}
+	for _, f := range files {
+		lt := ""
+		if f.LogType != "" {
+			lt = ", log_type=" + f.LogType
+		}
+		fmt.Fprintf(out, "Extra log file: %s (job=%s%s)\n", f.Path, f.Job, lt)
+	}
+	if takeOver {
+		fmt.Fprintln(out, "Take over: on (conflicting existing configs are moved to *"+disabledSuffix+")")
 	}
 }
 
@@ -292,23 +423,37 @@ func conflictErr(t *target) error {
 	if len(t.conflicts) == 0 {
 		return nil
 	}
-	return fmt.Errorf("CONFIG CONFLICT: the existing Alloy setup cannot be safely reused, nothing was changed:\n  - %s\nResolve these by hand and re-run loghub install (see docs/alloy.md)",
-		strings.Join(t.conflicts, "\n  - "))
+	msgs, movable := make([]string, len(t.conflicts)), false
+	for i, c := range t.conflicts {
+		msgs[i] = c.msg
+		movable = movable || c.file != ""
+	}
+	hint := ""
+	if movable {
+		hint = ", or re-run with --take-over to move the conflicting files to <file>" + disabledSuffix
+	}
+	return fmt.Errorf("CONFIG CONFLICT: the existing Alloy setup cannot be safely reused, nothing was changed:\n  - %s\nResolve these by hand and re-run loghub install (see docs/alloy.md)%s",
+		strings.Join(msgs, "\n  - "), hint)
 }
 
 // changes lists the files activation writes, in write order: the config first,
 // the env file last so CONFIG_FILE only moves once the config exists.
 func (t *target) changes(cfg []byte) []change {
-	return []change{
-		{t.managed, cfg},
-		{dropInPath, []byte(dropInContent)},
-		{t.envPath, setEnvValue(t.envOld, "CONFIG_FILE", t.configFile)},
-	}
+	return append(slices.Clone(t.disabled),
+		change{path: t.managed, data: cfg},
+		change{path: dropInPath, data: t.dropIn},
+		change{path: t.envPath, data: setEnvValue(t.envOld, "CONFIG_FILE", t.configFile)},
+	)
 }
 
 func (h *host) anyDiffers(changes []change) bool {
 	for _, c := range changes {
-		if cur, err := os.ReadFile(h.path(c.path)); err != nil || !bytes.Equal(cur, c.data) {
+		cur, err := os.ReadFile(h.path(c.path))
+		if c.remove {
+			if err == nil {
+				return true
+			}
+		} else if err != nil || !bytes.Equal(cur, c.data) {
 			return true
 		}
 	}
@@ -411,7 +556,15 @@ func (h *host) activate(run func(string, ...string) ([]byte, error), changes []c
 		return fmt.Errorf("%w\nrolled back to the previous Alloy config and service state", cause)
 	}
 	for i, c := range changes {
-		if err := h.write(c.path, c.data, backups[i].mode); err != nil {
+		var err error
+		if !c.remove {
+			err = h.write(c.path, c.data, backups[i].mode)
+		} else if err = os.Remove(h.path(c.path)); errors.Is(err, fs.ErrNotExist) {
+			err = nil
+		} else if err != nil {
+			err = fmt.Errorf("removing %s: %w", c.path, err)
+		}
+		if err != nil {
 			return fail(err, i, false)
 		}
 	}
@@ -521,7 +674,6 @@ func writeFileAtomic(name string, data []byte, perm fs.FileMode) error {
 // besides read-only detection is `alloy fmt` on a temp file.
 func (h *host) dryRun(out io.Writer, run func(string, ...string) ([]byte, error), pkg string, installed bool, t *target, cfg []byte) (*Result, error) {
 	res := &Result{ConfigPath: t.managed}
-	fmt.Fprintln(out, "Dry run: nothing will be changed.")
 	if installed {
 		fmt.Fprintln(out, "Alloy: already installed, would be reused.")
 	} else {
@@ -531,7 +683,9 @@ func (h *host) dryRun(out io.Writer, run func(string, ...string) ([]byte, error)
 	}
 	for _, c := range t.changes(cfg) {
 		state := "unchanged"
-		if cur, err := os.ReadFile(h.path(c.path)); errors.Is(err, fs.ErrNotExist) {
+		if cur, err := os.ReadFile(h.path(c.path)); c.remove {
+			state = "would remove (take-over; its copy is " + c.path + disabledSuffix + ")"
+		} else if errors.Is(err, fs.ErrNotExist) {
 			state = "would create"
 		} else if err != nil || !bytes.Equal(cur, c.data) {
 			state = "would update"
@@ -542,6 +696,7 @@ func (h *host) dryRun(out io.Writer, run func(string, ...string) ([]byte, error)
 		fmt.Fprintf(out, "  %s: %s\n", c.path, state)
 	}
 	fmt.Fprintf(out, "  CONFIG_FILE in %s: %s\n", t.envPath, t.configFile)
+	reportDisabled(out, t.disabled, "Take over: ")
 	if err := conflictErr(t); err != nil {
 		return res, err
 	}

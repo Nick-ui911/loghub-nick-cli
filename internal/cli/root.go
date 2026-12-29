@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strconv"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -28,6 +30,7 @@ type Deps struct {
 	Dial              func(ctx context.Context, network, addr string) (net.Conn, error)
 	FindManagedConfig func(root string) (string, error)
 	InstallAlloy      func(context.Context, alloy.Options) (*alloy.Result, error)
+	InterfaceIP       func(name string) (string, error)
 	InstallPython     func(context.Context, python.InstallOptions) (*python.InstallResult, error)
 	RunPython         func([]string, python.RunOptions) error
 	LookPath          func(string) (string, error)
@@ -47,6 +50,7 @@ func Execute(version string) int {
 		Dial:              (&net.Dialer{}).DialContext,
 		FindManagedConfig: alloy.FindManagedConfig,
 		InstallAlloy:      alloy.Install,
+		InterfaceIP:       alloy.InterfaceIPv4,
 		InstallPython:     python.Install,
 		RunPython:         python.Run,
 		LookPath:          exec.LookPath,
@@ -124,8 +128,9 @@ set wins over the file. Its [host] table holds the settings of 'loghub install'.
 
 func installCmd(d Deps) *cobra.Command {
 	var dest alloy.Destinations
+	var pipe alloy.Pipeline
 	var root string
-	var dryRun bool
+	var dryRun, takeOver bool
 	cmd := &cobra.Command{
 		Use:   "install",
 		Short: "Install or reuse Grafana Alloy and apply the LogHub pipeline config",
@@ -134,9 +139,21 @@ func installCmd(d Deps) *cobra.Command {
 			if d.hostConfigErr != nil {
 				return d.hostConfigErr
 			}
+			// Not a flag default, so --help never prints the tenant.
+			if pipe.TenantID == "" {
+				pipe.TenantID = doctor.Getenv(d.Environ, "LOGHUB_TENANT_ID")
+			}
+			if v := doctor.Getenv(d.Environ, "LOGHUB_TAKE_OVER"); v != "" && !cmd.Flags().Changed("take-over") {
+				b, err := strconv.ParseBool(v)
+				if err != nil {
+					return usageError{fmt.Errorf("LOGHUB_TAKE_OVER=%q is not true or false", v)}
+				}
+				takeOver = b
+			}
 			// alloy.Install reports progress and its outcome to Out.
 			_, err := d.InstallAlloy(cmd.Context(), alloy.Options{
-				Runner: d.Runner, Root: root, Destinations: dest, DryRun: dryRun, Out: d.Stdout, Euid: d.Euid,
+				Runner: d.Runner, Root: root, Destinations: dest, Pipeline: pipe, TakeOver: takeOver,
+				DryRun: dryRun, Out: d.Stdout, Euid: d.Euid, InterfaceIP: d.InterfaceIP,
 			})
 			return err
 		},
@@ -149,6 +166,24 @@ func installCmd(d Deps) *cobra.Command {
 	urlFlag(&dest.PrometheusURL, "prometheus-url", "LOGHUB_PROMETHEUS_URL", "Prometheus remote-write URL")
 	urlFlag(&dest.TempoURL, "tempo-url", "LOGHUB_TEMPO_URL", "Tempo OTLP/HTTP URL")
 	urlFlag(&dest.PyroscopeURL, "pyroscope-url", "LOGHUB_PYROSCOPE_URL", "Pyroscope URL")
+	list := func(env, sep string) []string {
+		var out []string
+		for _, s := range strings.Split(doctor.Getenv(d.Environ, env), sep) {
+			if s = strings.TrimSpace(s); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	f.StringVar(&pipe.TenantID, "tenant-id", "", "tenant sent as the X-Scope-OrgID header to all four destinations (env LOGHUB_TENANT_ID)")
+	f.StringVar(&pipe.Listen, "otlp-listen", doctor.Getenv(d.Environ, "LOGHUB_OTLP_LISTEN"),
+		"OTLP receiver address: an IP, or an interface such as docker0 resolved at install; empty listens on 0.0.0.0 (env LOGHUB_OTLP_LISTEN)")
+	f.StringArrayVar(&pipe.Labels, "label", list("LOGHUB_LABELS", ","),
+		"static label name=value added to metrics, logs, spans and profiles that lack it; repeatable (env LOGHUB_LABELS, comma-separated)")
+	f.StringArrayVar(&pipe.LogFiles, "log-file", list("LOGHUB_LOG_FILES", ";"),
+		"extra log file to tail: path=/abs/file.log,job=name[,log_type=type]; repeatable (env LOGHUB_LOG_FILES, ;-separated)")
+	f.BoolVar(&takeOver, "take-over", false,
+		"move existing Alloy configs that conflict with LogHub to <file>.loghub-disabled instead of stopping (env LOGHUB_TAKE_OVER)")
 	f.BoolVar(&dryRun, "dry-run", false, "render and validate the config, change nothing")
 	f.StringVar(&root, "root", "/", "filesystem prefix (tests)")
 	_ = f.MarkHidden("root")
