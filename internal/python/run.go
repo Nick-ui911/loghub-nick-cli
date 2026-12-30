@@ -130,6 +130,16 @@ func mapEnv(environ []string) (env, warnings []string, err error) {
 	if u, err := url.Parse(endpoint); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		return nil, nil, fmt.Errorf("%s=%q must be an http(s) URL with a host, e.g. http://172.17.0.1:4318", EnvOTLPEndpoint, endpoint)
 	}
+	logs := "otlp"
+	if v := strings.TrimSpace(getenv(environ, EnvLogs)); v != "" {
+		on, err := strconv.ParseBool(v)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%s=%q is not true or false", EnvLogs, v)
+		}
+		if !on {
+			logs = "none"
+		}
+	}
 
 	// Existing keys are updated in place and new ones appended in a fixed order.
 	env = append([]string(nil), environ...)
@@ -164,7 +174,10 @@ func mapEnv(environ []string) (env, warnings []string, err error) {
 	override("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
 	setDefault("OTEL_TRACES_EXPORTER", "otlp")
 	setDefault("OTEL_METRICS_EXPORTER", "otlp")
-	override("OTEL_LOGS_EXPORTER", "none") // logs reach Loki via stdout -> Docker -> Alloy
+	// loghub-instrumentation exports every logger's records; the logging instrumentor's
+	// own root-logger handler would send the root ones twice.
+	override("OTEL_LOGS_EXPORTER", logs)
+	override("OTEL_PYTHON_LOG_AUTO_INSTRUMENTATION", "false")
 	return env, warnings, nil
 }
 

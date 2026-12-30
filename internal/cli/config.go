@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -32,6 +33,7 @@ type fileConfig struct {
 	TraceFunctions           []string `toml:"trace_functions"`
 	DisabledInstrumentations []string `toml:"disabled_instrumentations"`
 	Disabled                 bool     `toml:"disabled"`
+	Logs                     *bool    `toml:"logs"` // nil: not set, so the default (on) applies
 	Python                   string   `toml:"python"`
 	Host                     struct {
 		LokiURL       string              `toml:"loki_url"`
@@ -43,6 +45,7 @@ type fileConfig struct {
 		Labels        map[string]string   `toml:"labels"`
 		LogFiles      []map[string]string `toml:"log_files"` // path, job, and any other labels
 		TakeOver      bool                `toml:"take_over"`
+		EBLogs        *bool               `toml:"eb_logs"`
 	} `toml:"host"`
 }
 
@@ -88,6 +91,12 @@ func withConfig(environ []string) (env []string, hostErr error, err error) {
 	if c.Host.TakeOver {
 		takeOver = "true"
 	}
+	boolStr := func(b *bool) string {
+		if b == nil {
+			return ""
+		}
+		return strconv.FormatBool(*b)
+	}
 	var labels, files []string
 	for _, k := range slices.Sorted(maps.Keys(c.Host.Labels)) {
 		labels = append(labels, k+"="+c.Host.Labels[k])
@@ -109,6 +118,7 @@ func withConfig(environ []string) (env []string, hostErr error, err error) {
 		{"LOGHUB_TRACE_FUNCTIONS", strings.Join(c.TraceFunctions, ",")},
 		{"OTEL_PYTHON_DISABLED_INSTRUMENTATIONS", strings.Join(c.DisabledInstrumentations, ",")},
 		{"LOGHUB_DISABLED", disabled},
+		{"LOGHUB_LOGS", boolStr(c.Logs)},
 		{"LOGHUB_PYTHON", c.Python},
 		{"LOGHUB_LOKI_URL", c.Host.LokiURL},
 		{"LOGHUB_PROMETHEUS_URL", c.Host.PrometheusURL},
@@ -119,6 +129,7 @@ func withConfig(environ []string) (env []string, hostErr error, err error) {
 		{"LOGHUB_LABELS", strings.Join(labels, ",")},
 		{"LOGHUB_LOG_FILES", strings.Join(files, ";")},
 		{"LOGHUB_TAKE_OVER", takeOver},
+		{"LOGHUB_EB_LOGS", boolStr(c.Host.EBLogs)},
 	} {
 		if kv[1] != "" && doctor.Getenv(environ, kv[0]) == "" {
 			out = append(out, kv[0]+"="+kv[1])
@@ -133,12 +144,13 @@ const ebGetConfig = "/opt/elasticbeanstalk/bin/get-config"
 // withEBProperties adds the LOGHUB_* Elastic Beanstalk environment properties that
 // environ does not set, so a deploy hook needs no code to pass them on. They rank
 // between real variables and loghub.toml. Elsewhere it returns environ unchanged.
-func withEBProperties(ctx context.Context, r hostexec.Runner, environ []string, stderr io.Writer) []string {
+// onEB reports whether this is an Elastic Beanstalk host.
+func withEBProperties(ctx context.Context, r hostexec.Runner, environ []string, stderr io.Writer) (env []string, onEB bool) {
 	if r == nil {
-		return environ
+		return environ, false
 	}
 	if _, err := r.LookPath(ebGetConfig); err != nil {
-		return environ
+		return environ, false
 	}
 	out, err := r.Run(ctx, ebGetConfig, "environment")
 	var props map[string]string
@@ -147,13 +159,13 @@ func withEBProperties(ctx context.Context, r hostexec.Runner, environ []string, 
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "loghub: ignoring Elastic Beanstalk environment properties: %v\n", err)
-		return environ
+		return environ, true
 	}
-	env := slices.Clip(environ)
+	env = slices.Clip(environ)
 	for _, k := range slices.Sorted(maps.Keys(props)) {
 		if strings.HasPrefix(k, "LOGHUB_") && props[k] != "" && doctor.Getenv(environ, k) == "" {
 			env = append(env, k+"="+props[k])
 		}
 	}
-	return env
+	return env, true
 }

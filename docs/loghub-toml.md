@@ -68,6 +68,7 @@ Each key becomes the environment variable LogHub already reads.
 | `trace_functions` (list) | `LOGHUB_TRACE_FUNCTIONS` (joined with commas) | the app, through loghub-instrumentation |
 | `disabled_instrumentations` (list) | `OTEL_PYTHON_DISABLED_INSTRUMENTATIONS` (joined with commas) | the app, through opentelemetry-instrument |
 | `disabled = true` | `LOGHUB_DISABLED=true` | `loghub run python` (starts the app without LogHub) |
+| `logs = false` | `LOGHUB_LOGS=false` | `loghub run python` (keeps the app's log records out of OTLP; on by default) |
 | `python` | `LOGHUB_PYTHON` | `loghub install python`, `loghub doctor python` |
 
 Under `[host]`:
@@ -83,6 +84,7 @@ Under `[host]`:
 | `labels` (table) | `LOGHUB_LABELS` (`name=value` joined with commas) | `sudo loghub install` (static labels) |
 | `[[host.log_files]]` (`path`, `job`, other labels such as `log_type`, `namespace`) | `LOGHUB_LOG_FILES` (entries joined with `;`) | `sudo loghub install` (extra log files) |
 | `take_over = true` | `LOGHUB_TAKE_OVER=true` | `sudo loghub install` (move conflicting configs aside) |
+| `eb_logs = false` | `LOGHUB_EB_LOGS=false` | `sudo loghub install` (Elastic Beanstalk log preset; on by default on EB hosts) |
 
 `loghub install` also takes the `env` and `service_name` labels from the top-level
 `environment` and `service_name`. On Elastic Beanstalk, `LOGHUB_*` environment

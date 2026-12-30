@@ -57,7 +57,7 @@ func TestRunPythonMapsEnvAndExecs(t *testing.T) {
 		"SVC=":   "checkout",
 		"EP=":    "http://collector.loghub.test:4318",
 		"PROTO=": "http/protobuf",
-		"LOGS=":  "none",
+		"LOGS=":  "otlp",
 		"PID=":   strconv.Itoa(r.pid), // loghub exec()ed: the app is the loghub process
 	} {
 		if got := lineWith(r.stdout, prefix); got != want {

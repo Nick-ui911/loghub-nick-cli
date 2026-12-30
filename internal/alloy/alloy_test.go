@@ -3,9 +3,11 @@ package alloy
 import (
 	"bytes"
 	"flag"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -27,11 +29,19 @@ var testPipe = Pipeline{
 	LogFiles: []string{"path=/var/app/current/aws_inventory/logs/app.log,job=aws-inventory,namespace=/log/aws-inventory,log_type=app", "path=/var/log/app/*.err,job=aws-inventory,log_type=error"},
 }
 
+// ebPipe is an Elastic Beanstalk host whose loghub.toml has no [[host.log_files]].
+var ebPipe = Pipeline{
+	TenantID: "15",
+	Listen:   "172.17.0.1",
+	Labels:   []string{"env=test", "service_name=aws-inventory", "company=Walkover", "product=MSG91", "service_type=test"},
+	EBLogs:   true,
+}
+
 func TestRenderGolden(t *testing.T) {
 	for _, tc := range []struct {
 		golden string
 		p      Pipeline
-	}{{"loghub.alloy.golden", Pipeline{}}, {"loghub-options.alloy.golden", testPipe}} {
+	}{{"loghub.alloy.golden", Pipeline{}}, {"loghub-options.alloy.golden", testPipe}, {"loghub-eb.alloy.golden", ebPipe}} {
 		got, err := Render(testDest, tc.p)
 		if err != nil {
 			t.Fatal(err)
@@ -106,6 +116,25 @@ func TestPipelineValidate(t *testing.T) {
 	}
 }
 
+func TestEBPreset(t *testing.T) {
+	_, files, err := Pipeline{EBLogs: true, LogFiles: []string{"path=/var/log/nginx/error.log,job=mine"}}.parse()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, f := range files {
+		got = append(got, fmt.Sprintf("%s %s %v", f.Path, f.Job, f.Preset))
+	}
+	want := []string{"/var/log/nginx/error.log mine false", "/var/log/nginx/access.log nginx true",
+		"/var/log/web.stdout.log celery true", "/var/log/eb-engine.log eb-engine true", "/var/log/messages messages true"}
+	if !slices.Equal(got, want) {
+		t.Errorf("files:\n got %q\nwant %q", got, want)
+	}
+	if _, files, _ := (Pipeline{}).parse(); len(files) != 0 {
+		t.Errorf("preset without EBLogs: %v", files)
+	}
+}
+
 func TestRenderContents(t *testing.T) {
 	out, err := Render(testDest, Pipeline{})
 	if err != nil {
@@ -126,8 +155,8 @@ func TestRenderContents(t *testing.T) {
 		}
 	}
 	blocks := regexp.MustCompile(`(?m)^([a-z][\w.]*) "([^"]*)" \{`).FindAllStringSubmatch(s, -1)
-	if len(blocks) != 21 {
-		t.Errorf("got %d labelled components, want 21", len(blocks))
+	if len(blocks) != 23 {
+		t.Errorf("got %d labelled components, want 23", len(blocks))
 	}
 	for _, b := range blocks {
 		if !strings.HasPrefix(b[2], "loghub") {

@@ -13,8 +13,8 @@ import (
 	"strings"
 )
 
-// InstrumentationName is LogHub's own Python package: APScheduler and
-// clickhouse-connect spans and LOGHUB_TRACE_FUNCTIONS.
+// InstrumentationName is LogHub's own Python package: app log records over OTLP,
+// APScheduler and clickhouse-connect spans, and LOGHUB_TRACE_FUNCTIONS.
 const InstrumentationName = "loghub-instrumentation"
 
 // EnvTraceFunctions lists extra functions to trace, read by that package.

@@ -5,7 +5,7 @@ Python Docker services onto the LogHub telemetry pipeline:
 
 | Signal | Path |
 |---|---|
-| Logs | container stdout/stderr → Docker → Alloy (`loki.source.docker`) → **Loki** |
+| Logs | app log records (every Python logger, with trace and span IDs) over OTLP, container stdout/stderr and host log files → Alloy → **Loki** |
 | Metrics | host metrics (`prometheus.exporter.unix`) + app OTLP metrics → Alloy → **Prometheus remote-write** |
 | Traces | app OpenTelemetry → Alloy OTLP receiver (4317 gRPC / 4318 HTTP) → **Tempo** |
 | CPU profiles | Alloy eBPF profiler (`pyroscope.ebpf`) → **Pyroscope** |
@@ -28,7 +28,7 @@ start command.
 
 | Command | Where | What it does |
 |---|---|---|
-| `loghub install [--loki-url --prometheus-url --tempo-url --pyroscope-url] [--tenant-id --otlp-listen --label --log-file --take-over] [--dry-run]` | EC2 host, as root | Install or reuse Alloy, then validate and apply the managed config, rolling back on failure. See [docs/alloy.md](docs/alloy.md#options). |
+| `loghub install [--loki-url --prometheus-url --tempo-url --pyroscope-url] [--tenant-id --otlp-listen --label --log-file --take-over --eb-logs] [--dry-run]` | EC2 host, as root | Install or reuse Alloy, then validate and apply the managed config, rolling back on failure. See [docs/alloy.md](docs/alloy.md#options). |
 | `loghub install python [--python PATH]` | image build | Install pinned OpenTelemetry packages and the approved instrumentors. See [docs/python.md](docs/python.md). |
 | `loghub run python -- <cmd> [args...]` | container start | Map `LOGHUB_*` to `OTEL_*`, then exec the command under `opentelemetry-instrument`. |
 | `loghub doctor` / `loghub doctor python` | host / container | Diagnostics. Exits 1 if any check fails. |
@@ -190,9 +190,13 @@ Startup needs no network.
 | `LOGHUB_ENVIRONMENT` | `staging` | `deployment.environment` and `deployment.environment.name` resource attributes |
 | `LOGHUB_OTLP_ENDPOINT` | `http://172.17.0.1:4318` | `OTEL_EXPORTER_OTLP_ENDPOINT` with `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` |
 
-**Protocol:** the launcher exports traces and metrics over **OTLP http/protobuf** to the
-host Alloy on port **4318**. Give the base URL only; the SDK appends `/v1/traces` and
-`/v1/metrics`. OTLP log export is off, because logs go through stdout.
+**Protocol:** the launcher exports traces, metrics and logs over **OTLP http/protobuf** to
+the host Alloy on port **4318**. Give the base URL only; the SDK appends `/v1/traces`,
+`/v1/metrics` and `/v1/logs`. Every record the app logs through Python's `logging` module,
+from any logger (also those with `propagate: false`), goes to Loki with the trace and span
+it was logged in. The app's own log output does not change. `LOGHUB_LOGS=false` (or
+`logs = false` in `loghub.toml`) turns log export off. Details:
+[docs/python.md](docs/python.md#app-logs).
 
 **Reachability:** the endpoint must be reachable **from inside the app container**.
 `127.0.0.1` points at the container itself. Use the Docker bridge gateway
@@ -217,6 +221,12 @@ trace_functions = ["myapp.jobs:sync_orders"]
 `service_name` and `environment` labels on logs and profiles, so they match the trace and
 metric resource.
 
+**Each log line once:** also label the container `loghub.logs=otlp`. Alloy then skips its
+stdout, because those lines already arrive over OTLP, and still reads its stderr, which
+carries crash output that never goes through `logging`. Without the label, logged lines
+arrive twice: once from container output and once over OTLP. See
+[docs/alloy.md](docs/alloy.md#container-logs-and-otlp-logs).
+
 ### Example: a Gunicorn service
 
 Keep the service's existing Gunicorn arguments exactly as they are and put
@@ -229,7 +239,7 @@ gunicorn myapp.wsgi:application --bind 0.0.0.0:8000 --workers 4 --timeout 120 --
 
 # after
 docker run -d --name my-api \
-  --label loghub.service=my-api --label loghub.environment=staging \
+  --label loghub.service=my-api --label loghub.environment=staging --label loghub.logs=otlp \
   -e LOGHUB_SERVICE_NAME=my-api \
   -e LOGHUB_ENVIRONMENT=staging \
   -e LOGHUB_OTLP_ENDPOINT=http://172.17.0.1:4318 \

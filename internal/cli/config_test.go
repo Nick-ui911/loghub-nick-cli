@@ -33,6 +33,7 @@ trace_functions = [
 ]
 disabled_instrumentations = ["jinja2", "kafka"]
 disabled = true
+logs = false
 python = "/app/.venv/bin/python"
 
 [host]
@@ -44,6 +45,7 @@ tenant_id = "15"
 otlp_listen = "docker0"
 labels = { env = "test", company = "Walkover" }
 take_over = true
+eb_logs = true
 
 [[host.log_files]]
 path = "/var/app/current/logs/app.log"
@@ -70,6 +72,7 @@ func TestConfigAllSettings(t *testing.T) {
 		"LOGHUB_TRACE_FUNCTIONS=app.jobs:sync_orders,app.reports:Report.build",
 		"OTEL_PYTHON_DISABLED_INSTRUMENTATIONS=jinja2,kafka",
 		"LOGHUB_DISABLED=true",
+		"LOGHUB_LOGS=false",
 		"LOGHUB_PYTHON=/app/.venv/bin/python",
 		"LOGHUB_LOKI_URL=https://loki.example/push",
 		"LOGHUB_PROMETHEUS_URL=https://prom.example/write",
@@ -80,6 +83,7 @@ func TestConfigAllSettings(t *testing.T) {
 		"LOGHUB_LABELS=company=Walkover,env=test",
 		"LOGHUB_LOG_FILES=path=/var/app/current/logs/app.log,job=billing,namespace=/log/billing;path=/var/log/billing/*.err,job=billing,log_type=error",
 		"LOGHUB_TAKE_OVER=true",
+		"LOGHUB_EB_LOGS=true",
 	)
 	if !slices.Equal(got, want) {
 		t.Fatalf("got  %q\nwant %q", got, want)
@@ -230,13 +234,14 @@ func TestInstallOptions(t *testing.T) {
 		// env is given in [host] labels; service_name comes from the app's service_name.
 		Labels:   []string{"company=Walkover", "env=test", "service_name=billing-api"},
 		LogFiles: []string{"path=/var/app/current/logs/app.log,job=billing,namespace=/log/billing", "path=/var/log/billing/*.err,job=billing,log_type=error"},
+		EBLogs:   true, // eb_logs = true, though this is not an Elastic Beanstalk host
 	}
 	if fmt.Sprint(got.Pipeline) != fmt.Sprint(want) || !got.TakeOver || got.InterfaceIP != nil {
 		t.Errorf("from file: %+v take-over %v", got.Pipeline, got.TakeOver)
 	}
 
 	_, _, _ = run(d, "install", "--tenant-id", "42", "--otlp-listen", "10.0.0.5", "--label", "env=prod", "--label", "product=MSG91",
-		"--log-file", "path=/x.log,job=x", "--take-over=false")
+		"--log-file", "path=/x.log,job=x", "--take-over=false", "--eb-logs=false")
 	want = alloy.Pipeline{TenantID: "42", Listen: "10.0.0.5", Labels: []string{"env=prod", "product=MSG91", "service_name=billing-api"}, LogFiles: []string{"path=/x.log,job=x"}}
 	if fmt.Sprint(got.Pipeline) != fmt.Sprint(want) || got.TakeOver {
 		t.Errorf("flags: %+v take-over %v", got.Pipeline, got.TakeOver)
@@ -253,9 +258,9 @@ func TestInstallOptions(t *testing.T) {
 
 // On Elastic Beanstalk, LOGHUB_* properties rank between real variables and the file.
 func TestEBProperties(t *testing.T) {
-	p := writeConfig(t, t.TempDir(), "service_name = \"api\"\nenvironment = \"staging\"\n[host]\ntenant_id = \"1\"\n")
+	p := writeConfig(t, t.TempDir(), "service_name = \"api\"\nenvironment = \"staging\"\n[host]\ntenant_id = \"1\"\neb_logs = true\n")
 	var got alloy.Options
-	props := `{"LOGHUB_ENVIRONMENT": "prod", "LOGHUB_TENANT_ID": "7", "LOGHUB_OTLP_LISTEN": "docker0", "SERVICE_NAME": "ignored"}`
+	props := `{"LOGHUB_ENVIRONMENT": "prod", "LOGHUB_TENANT_ID": "7", "LOGHUB_OTLP_LISTEN": "docker0", "LOGHUB_EB_LOGS": "false", "SERVICE_NAME": "ignored"}`
 	f := &hostexec.Fake{Handlers: map[string]hostexec.Handler{ebGetConfig: hostexec.Out(props)}}
 	d := Deps{
 		Environ:      []string{ConfigEnv + "=" + p, "LOGHUB_TENANT_ID=9"},
@@ -265,7 +270,7 @@ func TestEBProperties(t *testing.T) {
 	if code, _, errOut := run(d, "install"); code != 0 {
 		t.Fatalf("code %d: %s", code, errOut)
 	}
-	// variable 9 beats property 7 beats file 1; property prod beats file staging
+	// variable 9 beats property 7 beats file 1; property prod beats file staging; property eb_logs false beats file true
 	want := alloy.Pipeline{TenantID: "9", Listen: "docker0", Labels: []string{"env=prod", "service_name=api"}}
 	if fmt.Sprint(got.Pipeline) != fmt.Sprint(want) {
 		t.Errorf("got %+v, want %+v", got.Pipeline, want)
@@ -274,9 +279,20 @@ func TestEBProperties(t *testing.T) {
 		t.Errorf("calls %q", c)
 	}
 
+	// eb_logs: flag > variable > property
+	d.Environ = append(d.Environ, "LOGHUB_EB_LOGS=true")
+	if _, _, _ = run(d, "install"); !got.Pipeline.EBLogs {
+		t.Error("LOGHUB_EB_LOGS=true lost to the property")
+	}
+	if _, _, _ = run(d, "install", "--eb-logs=false"); got.Pipeline.EBLogs {
+		t.Error("--eb-logs=false lost to LOGHUB_EB_LOGS")
+	}
+
+	// Unreadable properties: still an Elastic Beanstalk host, so the preset is on by default.
+	d.Environ = []string{"LOGHUB_TENANT_ID=9"}
 	f.Handlers[ebGetConfig] = hostexec.Out("not json")
 	code, _, errOut := run(d, "install")
-	if code != 0 || !strings.Contains(errOut, "ignoring Elastic Beanstalk environment properties") || got.Pipeline.TenantID != "9" {
-		t.Errorf("bad properties: code %d stderr %q", code, errOut)
+	if code != 0 || !strings.Contains(errOut, "ignoring Elastic Beanstalk environment properties") || got.Pipeline.TenantID != "9" || !got.Pipeline.EBLogs {
+		t.Errorf("bad properties: code %d stderr %q eb_logs %v", code, errOut, got.Pipeline.EBLogs)
 	}
 }

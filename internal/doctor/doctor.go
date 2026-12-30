@@ -104,7 +104,7 @@ func Python(ctx context.Context, o Options) []Result {
 			rs = append(rs, Result{k, OK, v})
 		}
 	}
-	rs = append(rs, o.otelOverrides(), o.traceFunctions())
+	rs = append(rs, o.otelOverrides(), o.traceFunctions(), o.logExport())
 
 	if p, err := o.Runner.LookPath("opentelemetry-instrument"); err != nil {
 		rs = append(rs, Result{"opentelemetry-instrument", Fail, "not on PATH; run 'loghub install python'"})
@@ -182,6 +182,22 @@ func (o Options) traceFunctions() Result {
 		return Result{name, Warn, fmt.Sprintf("%d of %d entries malformed (want module:function or module:Class.method): %s", len(bad), len(entries), strings.Join(bad, ", "))}
 	}
 	return Result{name, OK, fmt.Sprintf("%d entries", len(entries))}
+}
+
+// logExport reports whether loghub run python exports app log records over OTLP.
+func (o Options) logExport() Result {
+	const name = "log export"
+	v := strings.TrimSpace(o.getenv(python.EnvLogs))
+	if v == "" {
+		return Result{name, OK, "on: log records go over OTLP with their trace context (" + python.EnvLogs + " not set)"}
+	}
+	switch on, err := strconv.ParseBool(v); {
+	case err != nil:
+		return Result{name, Fail, fmt.Sprintf("%s=%q is not true or false", python.EnvLogs, v)}
+	case on:
+		return Result{name, OK, "on: log records go over OTLP with their trace context"}
+	}
+	return Result{name, Skip, "off (" + python.EnvLogs + "=false): app logs reach Loki only as container output"}
 }
 
 // Print writes one line per result and returns how many failed.

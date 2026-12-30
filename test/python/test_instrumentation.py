@@ -8,6 +8,7 @@ import asyncio
 import concurrent.futures
 import functools
 import http.server
+import io
 import logging
 import os
 import subprocess
@@ -20,6 +21,9 @@ import unittest
 from unittest import mock
 
 from opentelemetry import trace
+from opentelemetry._logs import set_logger_provider
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -98,7 +102,7 @@ RequestsInstrumentor().instrument()
 URLLib3Instrumentor().instrument()
 
 import loghub_instrumentation  # noqa: E402
-from loghub_instrumentation import LogHubInstrumentor, _functions  # noqa: E402
+from loghub_instrumentation import LogHubInstrumentor, _functions, _logs  # noqa: E402
 
 LogHubInstrumentor().instrument()
 
@@ -186,6 +190,113 @@ class EntryPoint(unittest.TestCase):
         out = subprocess.run(["opentelemetry-instrument", sys.executable, "-c", "import samplemod; samplemod.sync_fn(1)"],
                              env=env, capture_output=True, text=True, timeout=60, check=True)
         self.assertIn('"name": "samplemod.sync_fn"', out.stdout)
+
+
+class Logs(unittest.TestCase):
+    """Every logger's records go over OTLP with their trace context; the app's output stays as it was."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.exported = InMemoryLogRecordExporter()
+        logger_provider = LoggerProvider()
+        logger_provider.add_log_record_processor(SimpleLogRecordProcessor(cls.exported))
+        set_logger_provider(logger_provider)
+        with mock.patch.dict(os.environ, OTEL_LOGS_EXPORTER="otlp"):
+            _logs.install()
+            _logs.install()  # a second install must not export twice
+        # Like a dictConfig logger with its own handler and propagate: false.
+        cls.out = io.StringIO()
+        handler = logging.StreamHandler(cls.out)
+        handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+        cls.app = logging.getLogger("collectors")
+        cls.app.addHandler(handler)
+        cls.app.setLevel(logging.INFO)
+        cls.app.propagate = False
+
+    def setUp(self):
+        self.exported.clear()
+        self.out.seek(0)
+        self.out.truncate()
+
+    def records(self):
+        return [(r.instrumentation_scope.name, r.log_record.body) for r in self.exported.get_finished_logs()]
+
+    def test_propagate_false_logger_and_root_in_a_span(self):
+        with tracer().start_as_current_span("request") as span:
+            self.app.info("lag %dms", 250)
+            logging.getLogger().warning("root says hi")
+        self.assertEqual(self.records(), [("collectors", "lag 250ms"), ("root", "root says hi")])
+        ctx = span.get_span_context()
+        for r in self.exported.get_finished_logs():
+            self.assertEqual((r.log_record.trace_id, r.log_record.span_id), (ctx.trace_id, ctx.span_id))
+        first = self.exported.get_finished_logs()[0].log_record
+        self.assertEqual((first.severity_text, first.attributes["code.function.name"]), ("INFO", "test_propagate_false_logger_and_root_in_a_span"))
+        self.assertEqual(self.out.getvalue(), "INFO collectors: lag 250ms\n")
+
+    def test_below_level_own_and_opentelemetry_loggers_are_not_exported(self):
+        self.app.debug("below the logger's level")
+        logging.getLogger("opentelemetry.sdk.test").warning("sdk noise")
+        logging.getLogger("loghub.instrumentation").warning("loghub noise")
+        self.assertEqual(self.records(), [])
+
+    def test_exception(self):
+        try:
+            {}["missing"]
+        except KeyError:
+            self.app.exception("lookup failed")
+        a = self.exported.get_finished_logs()[0].log_record.attributes
+        self.assertEqual((a["exception.type"], a["exception.message"]), ("KeyError", "missing"))
+        self.assertIn("Traceback", a["exception.stacktrace"])
+
+    def test_object_extra_adds_no_output(self):
+        class Obj:
+            def __repr__(self):
+                return "<Obj>"
+
+        with mock.patch.object(sys, "stderr", io.StringIO()) as err:  # where the SDK's "Invalid type" warning would go
+            self.app.info("with extra", extra={"obj": Obj()})
+        self.assertEqual(self.exported.get_finished_logs()[0].log_record.attributes["obj"], "<Obj>")
+        self.assertEqual((self.out.getvalue(), err.getvalue()), ("INFO collectors: with extra\n", ""))
+
+    def test_export_failure_never_reaches_the_app(self):
+        with mock.patch("opentelemetry.instrumentation.logging.handler.LoggingHandler.emit", side_effect=RuntimeError("broken")):
+            self.app.info("still logged")
+            self.app.info("again")
+        self.assertEqual(self.out.getvalue(), "INFO collectors: still logged\nINFO collectors: again\n")
+        self.assertEqual(sum("could not export a log record (RuntimeError: broken)" in m for m in warnings.messages), 1)
+
+
+def tracer():
+    return trace.get_tracer("test")
+
+
+class LogsEntryPoint(unittest.TestCase):
+    """Under opentelemetry-instrument with the settings `loghub run python` gives."""
+
+    SCRIPT = textwrap.dedent("""\
+        import logging, os
+        from opentelemetry._logs import get_logger_provider
+        print("wrapped", getattr(logging.Logger.callHandlers, "_loghub_logs", False))
+        print("root handlers", logging.getLogger().handlers)
+        logging.getLogger("app").warning("hello-once")
+        pid = os.fork()
+        if pid == 0:  # like a gunicorn worker: exports its own records, not the parent's
+            logging.getLogger("app").warning("from-child")
+            get_logger_provider().force_flush()
+            os._exit(0)
+        os.waitpid(pid, 0)
+        get_logger_provider().force_flush()
+    """)
+
+    def test_on_unless_exporter_is_none(self):
+        for exporter, on in (("console", True), ("none", False)):
+            env = dict(os.environ, OTEL_SERVICE_NAME="t", OTEL_TRACES_EXPORTER="none", OTEL_METRICS_EXPORTER="none",
+                       OTEL_LOGS_EXPORTER=exporter, OTEL_PYTHON_LOG_AUTO_INSTRUMENTATION="false")
+            out = subprocess.run(["opentelemetry-instrument", sys.executable, "-c", self.SCRIPT],
+                                 env=env, capture_output=True, text=True, timeout=60, check=True).stdout
+            self.assertIn(f"wrapped {on}", out)
+            self.assertIn("root handlers []", out)  # no second, root-only export path
+            self.assertEqual((out.count('"body": "hello-once"'), out.count('"body": "from-child"')), (int(on), int(on)), out)
 
 
 class Server(http.server.BaseHTTPRequestHandler):

@@ -76,9 +76,18 @@ discovery.relabel "loghub_containers" {
 		source_labels = ["__meta_docker_container_id"]
 		target_label  = "__container_id__"
 	}
+
+	// Marks stdout lines of containers labelled loghub.logs=otlp for loki.process
+	// to drop (a relabel drop would only strip their labels). Their stderr is kept.
+	rule {
+		source_labels = ["__meta_docker_container_label_loghub_logs", "__meta_docker_container_log_stream"]
+		regex         = "otlp;stdout"
+		target_label  = "loghub_drop"
+		replacement   = "otlp-stdout"
+	}
 }
 
-// ---- Logs: container stdout/stderr and log files -> Loki -----------------------------------
+// ---- Logs: container stdout/stderr, log files and app OTLP logs -> Loki ----------------------
 
 loki.source.docker "loghub" {
 	host          = "unix:///var/run/docker.sock"
@@ -102,11 +111,51 @@ loki.source.file "loghub_files" {
 	tail_from_end = true
 }
 
-// Strips ANSI colour codes from every line.
+// An app in a container labelled loghub.logs=otlp sends its log records over
+// OTLP, so its stdout is not read twice; stderr still brings crash output the
+// logging module never sees. Then strips ANSI colour codes from every line.
 loki.process "loghub" {
 	forward_to = [loki.relabel.loghub.receiver]
 
+	stage.match {
+		selector            = "{loghub_drop=\"otlp-stdout\"}"
+		action              = "drop"
+		drop_counter_reason = "loghub_logs_otlp"
+	}
+
 	stage.decolorize { }
+}
+
+// App log records from the OTLP receiver. Each line is JSON with body, traceid,
+// spanid, severity, attributes, resources and instrumentation_scope (the logger).
+otelcol.exporter.loki "loghub" {
+	forward_to = [loki.process.loghub_otlp.receiver]
+}
+
+// The exporter labels job (service.name) and level; service_name, environment
+// and env come from the resource. exporter and instance (one per process) are
+// dropped, so instance becomes this host below.
+loki.process "loghub_otlp" {
+	forward_to = [loki.relabel.loghub.receiver]
+
+	stage.json {
+		expressions = {
+			service_name = "resources.\"service.name\"",
+			environment  = "resources.\"deployment.environment\"",
+		}
+	}
+
+	stage.labels {
+		values = {
+			service_name = "",
+			environment  = "",
+			env          = "environment",
+		}
+	}
+
+	stage.label_drop {
+		values = ["exporter", "instance"]
+	}
 }
 
 // instance (this host) and the static labels, only where a stream lacks them.
@@ -235,7 +284,7 @@ prometheus.relabel "loghub" {
 	}
 }
 
-// ---- Traces: app OTLP -> Tempo (OTLP logs are not exported: apps log to stdout)
+// ---- App OTLP: traces -> Tempo, metrics -> Prometheus, logs -> Loki ---------
 
 otelcol.receiver.otlp "loghub" {
 	grpc {
@@ -249,6 +298,7 @@ otelcol.receiver.otlp "loghub" {
 
 	output {
 		metrics = [otelcol.processor.memory_limiter.loghub.input]
+		logs    = [otelcol.processor.memory_limiter.loghub.input]
 		traces  = [otelcol.processor.memory_limiter.loghub.input]
 	}
 }
@@ -261,6 +311,7 @@ otelcol.processor.memory_limiter "loghub" {
 
 	output {
 		metrics = [otelcol.processor.batch.loghub.input]
+		logs    = [otelcol.processor.batch.loghub.input]
 		traces  = [otelcol.processor.attributes.loghub.input]
 	}
 }
@@ -309,6 +360,7 @@ otelcol.processor.batch "loghub" {
 
 	output {
 		metrics = [otelcol.exporter.prometheus.loghub.input]
+		logs    = [otelcol.exporter.loki.loghub.input]
 		traces  = [otelcol.exporter.otlphttp.loghub.input]
 	}
 }

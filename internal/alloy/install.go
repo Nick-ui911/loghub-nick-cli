@@ -389,7 +389,11 @@ func describe(out io.Writer, p Pipeline, listenFrom string, takeOver bool) {
 		for _, l := range f.Labels {
 			extra += ", " + l.Name + "=" + l.Value
 		}
-		fmt.Fprintf(out, "Extra log file: %s (job=%s%s)\n", f.Path, f.Job, extra)
+		from := ""
+		if f.Preset {
+			from = " [EB preset]"
+		}
+		fmt.Fprintf(out, "Extra log file: %s (job=%s%s)%s\n", f.Path, f.Job, extra, from)
 	}
 	if takeOver {
 		fmt.Fprintln(out, "Take over: on (conflicting existing configs are moved to *"+disabledSuffix+")")

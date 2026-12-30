@@ -2,7 +2,7 @@
 
 Adds spans for code that has no OpenTelemetry instrumentor, without service code:
 APScheduler 3.x job runs, clickhouse-connect calls, and the functions named in
-LOGHUB_TRACE_FUNCTIONS. Every patch is fail-safe: an error while patching logs one
+LOGHUB_TRACE_FUNCTIONS. Exports the app's log records over OTLP with their trace context. Every patch is fail-safe: an error while patching logs one
 warning on the "loghub.instrumentation" logger and leaves the original in place.
 """
 
@@ -15,7 +15,7 @@ from opentelemetry.instrumentation.instrumentor import BaseInstrumentor
 log = logging.getLogger("loghub.instrumentation")
 tracer = trace.get_tracer("loghub.instrumentation")
 
-_PARTS = ("_apscheduler", "_clickhouse", "_functions")
+_PARTS = ("_logs", "_apscheduler", "_clickhouse", "_functions")
 
 
 def safe(what, hook):

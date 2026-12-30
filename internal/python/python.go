@@ -20,6 +20,7 @@ const (
 	EnvServiceName  = "LOGHUB_SERVICE_NAME"
 	EnvEnvironment  = "LOGHUB_ENVIRONMENT"
 	EnvOTLPEndpoint = "LOGHUB_OTLP_ENDPOINT"
+	EnvLogs         = "LOGHUB_LOGS" // false keeps app log records out of OTLP
 )
 
 // Tested OpenTelemetry release: core (api/sdk/exporter) and the matching contrib release.
@@ -99,7 +100,8 @@ var approved = map[string]bool{
 	// Deliberately not approved:
 	//  click, asyncclick: `celery worker` is not on their server skip list, so the whole
 	//    worker would become one span with every task inside it
-	//  structlog, exceptions: emit OpenTelemetry log records, and LogHub turns OTLP logs off
+	//  structlog, exceptions: emit their own OpenTelemetry log records, which would repeat
+	//    the records loghub-instrumentation already exports from the logging module
 	//  asyncio: traces nothing unless OTEL_PYTHON_ASYNCIO_* lists coroutines
 	//  system-metrics: repeats the host metrics Alloy collects, once per worker process
 	//  openai-v2, vertexai: released on their own version line, not ContribVersion

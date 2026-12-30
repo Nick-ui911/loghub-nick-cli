@@ -81,7 +81,7 @@ func TestProcessExitStatusAndArgv(t *testing.T) {
 	if code := exitCode(t, err); code != 42 {
 		t.Fatalf("exit %d, want 42; out:\n%s", code, out)
 	}
-	want := fmt.Sprintf("pid=%d\narg=[a b]\narg=[--]\narg=[-h]\narg=[\"q\" 'x']\narg=[]\nsvc=checkout logs=none\n", cmd.Process.Pid)
+	want := fmt.Sprintf("pid=%d\narg=[a b]\narg=[--]\narg=[-h]\narg=[\"q\" 'x']\narg=[]\nsvc=checkout logs=otlp\n", cmd.Process.Pid)
 	if string(out) != want {
 		t.Errorf("out:\n%s\nwant:\n%s", out, want)
 	}

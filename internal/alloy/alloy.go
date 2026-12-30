@@ -52,6 +52,7 @@ type Pipeline struct {
 	Listen   string   // OTLP receiver address: empty (0.0.0.0), an IP, or an interface such as docker0
 	Labels   []string // name=value, added to metrics, logs, spans and profiles that lack the label
 	LogFiles []string // path=/abs/file.log,job=name[,label=value...]: extra log files to tail
+	EBLogs   bool     // also tail the Elastic Beanstalk log files (ebLogFiles)
 }
 
 // Options configures Install.
@@ -131,6 +132,18 @@ func (l label) Replacement() string { return strings.ReplaceAll(l.Value, "$", "$
 type logFile struct {
 	Path, Job string
 	Labels    []label // log_type, namespace, ...; sorted by name
+	Preset    bool    // from ebLogFiles
+}
+
+// ebLogFiles are the Elastic Beanstalk host's own logs. They are written into the
+// config whether or not they exist yet: local.file_match picks a file up once it
+// appears. A LogFiles entry with the same path replaces the preset one.
+var ebLogFiles = []logFile{
+	{Path: "/var/log/nginx/access.log", Job: "nginx", Labels: []label{{"log_type", "access"}, {"namespace", "/log/nginx"}}},
+	{Path: "/var/log/nginx/error.log", Job: "nginx", Labels: []label{{"log_type", "error"}, {"namespace", "/log/nginx"}}},
+	{Path: "/var/log/web.stdout.log", Job: "celery", Labels: []label{{"log_type", "elastic-beanstalk-logs"}, {"namespace", "/var/log/web"}}},
+	{Path: "/var/log/eb-engine.log", Job: "eb-engine", Labels: []label{{"log_type", "elastic-beanstalk-logs"}, {"namespace", "/var/log"}}},
+	{Path: "/var/log/messages", Job: "messages", Labels: []label{{"log_type", "elastic-beanstalk-logs"}, {"namespace", "/var/log"}}},
 }
 
 var (
@@ -220,6 +233,12 @@ func (p Pipeline) parse() ([]label, []logFile, error) {
 		}
 		paths[f.Path] = true
 		files = append(files, f)
+	}
+	for _, f := range ebLogFiles {
+		if p.EBLogs && !paths[f.Path] {
+			f.Preset = true
+			files = append(files, f)
+		}
 	}
 	if len(bad) > 0 {
 		return nil, nil, fmt.Errorf("invalid loghub install options, nothing was changed:\n  %s", strings.Join(bad, "\n  "))

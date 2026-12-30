@@ -217,6 +217,34 @@ func TestPythonOverrides(t *testing.T) {
 	}
 }
 
+func TestPythonLogExport(t *testing.T) {
+	for _, tc := range []struct {
+		env    string
+		status Status
+		detail string
+	}{
+		{"", OK, "on: log records go over OTLP"},
+		{"true", OK, "on:"},
+		{"false", Skip, "off (LOGHUB_LOGS=false)"},
+		{"maybe", Fail, `LOGHUB_LOGS="maybe" is not true or false`},
+	} {
+		rs := Python(context.Background(), Options{
+			Runner:  &hostexec.Fake{Handlers: map[string]hostexec.Handler{"opentelemetry-instrument": hostexec.Out(""), "python3": hostexec.Out("")}},
+			Environ: []string{"LOGHUB_SERVICE_NAME=api", "LOGHUB_ENVIRONMENT=prod", "LOGHUB_OTLP_ENDPOINT=http://alloy", "LOGHUB_LOGS=" + tc.env},
+			Dial:    dialOK(new([]string)),
+		})
+		var r Result
+		for _, x := range rs {
+			if x.Name == "log export" {
+				r = x
+			}
+		}
+		if r.Status != tc.status || !strings.Contains(r.Detail, tc.detail) {
+			t.Errorf("%q: %s %q, want %s %q", tc.env, r.Status, r.Detail, tc.status, tc.detail)
+		}
+	}
+}
+
 func TestPythonTraceFunctions(t *testing.T) {
 	for _, tc := range []struct {
 		env    string

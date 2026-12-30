@@ -51,6 +51,7 @@ stderr and goes on without them.
 | `--label env=test` (repeatable) | `LOGHUB_LABELS` (`a=1,b=2`) | `labels = { env = "test" }` | Static labels for metrics, logs, spans and profiles. |
 | `--log-file path=/x.log,job=x[,name=value...]` (repeatable) | `LOGHUB_LOG_FILES` (entries separated by `;`) | `[[host.log_files]]` with `path`, `job` and any other labels (`log_type`, `namespace`, ...) | Extra log files to tail, each with its own `job` and labels. `path` may be a glob. Read from the end on first sight (`tail_from_end`), so old lines are not sent again. |
 | `--take-over` | `LOGHUB_TAKE_OVER=true` | `take_over = true` | Moves existing configs that conflict with LogHub aside instead of stopping. See [Taking over](#taking-over-an-existing-config). |
+| `--eb-logs=false` | `LOGHUB_EB_LOGS=false` | `eb_logs = false` | The [Elastic Beanstalk log preset](#elastic-beanstalk-log-preset). On by default on Elastic Beanstalk hosts, off elsewhere. |
 
 Rules the options are checked against (before anything happens, like the URLs):
 
@@ -82,7 +83,7 @@ kept as `service_instance_id`, and `instance` becomes the host name.
 | Signal | Where the labels are added | Kind |
 |--------|----------------------------|------|
 | Metrics (host and app) | `prometheus.relabel "loghub"` | series labels |
-| Logs (containers and files) | `loki.relabel "loghub"` | stream labels |
+| Logs (containers, files and OTLP) | `loki.relabel "loghub"` | stream labels |
 | Spans | `otelcol.processor.attributes "loghub"`, action `insert` | **span** attributes (`span.env` in TraceQL), not resource attributes |
 | Profiles | `discovery.relabel "loghub_profiles"` | profile labels; host processes (nginx, ...) get `service_name` from the app settings, container processes keep their container's |
 
@@ -105,12 +106,8 @@ tenant_id      = "15"
 otlp_listen    = "docker0"
 labels         = { company = "Walkover", product = "MSG91", service_type = "test" }
 take_over      = true
-
-[[host.log_files]]
-path      = "/var/app/current/aws_inventory/logs/app.log"
-job       = "aws-inventory"
-log_type  = "aws-inventory"
-namespace = "/log/aws-inventory"
+# No [[host.log_files]]: the app's log records arrive over OTLP, and the
+# Elastic Beanstalk preset tails nginx, web.stdout.log, eb-engine.log and messages.
 ```
 
 The host step is one line, with no logic (an EB `postdeploy` hook, or the
@@ -132,12 +129,71 @@ sudo loghub install \
   --otlp-listen docker0 \
   --label env=test --label service_name=aws-inventory \
   --label company=Walkover --label product=MSG91 --label service_type=test \
-  --log-file path=/var/app/current/aws_inventory/logs/app.log,job=aws-inventory,namespace=/log/aws-inventory \
   --take-over
 ```
 
 With the same inputs, the next run reports "nothing to do" and does not restart
 Alloy, so the hook can run on every deploy.
+
+### Elastic Beanstalk log preset
+
+When `/opt/elasticbeanstalk/bin/get-config` exists, install also tails these files:
+
+| Path | `job` | `log_type` | `namespace` |
+|------|-------|------------|-------------|
+| `/var/log/nginx/access.log` | `nginx` | `access` | `/log/nginx` |
+| `/var/log/nginx/error.log` | `nginx` | `error` | `/log/nginx` |
+| `/var/log/web.stdout.log` | `celery` | `elastic-beanstalk-logs` | `/var/log/web` |
+| `/var/log/eb-engine.log` | `eb-engine` | `elastic-beanstalk-logs` | `/var/log` |
+| `/var/log/messages` | `messages` | `elastic-beanstalk-logs` | `/var/log` |
+
+- All five paths go into the config whether or not the files exist. Alloy's
+  `local.file_match` checks every 10 s and starts tailing a file once it
+  appears, so no reinstall is needed. A path that never appears logs nothing.
+- Only "is this an Elastic Beanstalk host" is decided at install time. Turn the
+  preset off with `--eb-logs=false`, `LOGHUB_EB_LOGS=false`, the EB property
+  `LOGHUB_EB_LOGS=false` or `eb_logs = false` (in that order of precedence), or
+  on elsewhere with `--eb-logs`.
+- A `[[host.log_files]]` / `--log-file` entry with the same path wins: its labels
+  are used and the file is tailed once.
+- Like other log files, each is read from its end on first sight. Lines written
+  to a new file before Alloy notices it (up to 10 s) are not sent.
+- `--dry-run` lists them as `Extra log file: ... [EB preset]`.
+
+### Container logs and OTLP logs
+
+`loghub run python` sends every record the app logs through Python's `logging`
+module over OTLP (see [python.md](python.md#app-logs)). Alloy also reads every
+container's stdout and stderr. Without more, each logged line would reach Loki
+twice. Alloy cannot tell which containers run under LogHub, so the container
+says so with a label:
+
+| Container label | Alloy reads from the container | Arrives over OTLP |
+|-----------------|--------------------------------|-------------------|
+| none | stdout and stderr (as before) | the app's log records, if it runs under `loghub run python` |
+| `loghub.logs=otlp` | **stderr only** | the app's log records |
+
+Set the label where the image or container is defined (`LABEL loghub.logs=otlp`
+in the Dockerfile, or `labels:` in compose).
+
+The trade-off:
+
+- **stderr is kept** because it carries what never goes through `logging`: an
+  uncaught traceback at startup, a crash before LogHub's hook loads, loghub's own
+  errors, and Python's fatal errors. These reach Loki from the container output.
+- **A handler that writes to stderr still duplicates.** A `logging` handler on
+  `sys.stderr` (Python's default `StreamHandler()` and `basicConfig()`) puts each
+  of its lines in both places. Point console handlers at `sys.stdout`
+  (`stream: ext://sys.stdout` in a dictConfig) to get each line once.
+- **`print()` to stdout is not collected** for a labelled container, because it
+  does not go through `logging`.
+- No label is the safe default: nothing is lost, and lines from `logging` arrive
+  twice. The label is read per container, so other containers on the host
+  (sidecars, nginx) keep all their output.
+
+In Alloy, a relabel rule marks the stdout lines of labelled containers (a relabel
+`drop` would only strip their labels), and the first stage of `loki.process "loghub"`
+drops the marked lines.
 
 ## What the pipeline does
 
@@ -145,13 +201,15 @@ All component labels start with `loghub`, so they cannot collide with other
 pipelines in the same Alloy. The four write components come first in the file.
 
 - **Logs**: `discovery.docker` (unix:///var/run/docker.sock), then
-  `discovery.relabel`, then `loki.source.docker`, then `loki.relabel`, then
-  `loki.process` (strips ANSI colours), then `loki.relabel`, then `loki.write`
-  (retries on HTTP 429). The first relabel step maps container label
-  `loghub.service` to `service_name`, `loghub.environment` to `environment`, and
-  the container name to `container`. With `--log-file`, `local.file_match` and
-  `loki.source.file` (from the end of each file on first sight) feed the same
-  `loki.process`.
+  `discovery.relabel`, then `loki.source.docker`, then `loki.process` (drops the
+  stdout of `loghub.logs=otlp` containers, strips ANSI colours), then
+  `loki.relabel`, then `loki.write` (retries on HTTP 429). The first relabel step
+  maps container label `loghub.service` to `service_name`, `loghub.environment`
+  to `environment`, and the container name to `container`. With `--log-file` or
+  the EB preset, `local.file_match` and `loki.source.file` (from the end of each
+  file on first sight) feed the same `loki.process`. App log records from the
+  OTLP receiver go through `otelcol.exporter.loki` and `loki.process
+  "loghub_otlp"` into the same `loki.relabel` and `loki.write` (see below).
 - **Metrics**: host metrics flow from `prometheus.exporter.unix` (its own
   metrics included; container network devices `veth*`, `cali*` and docker ids
   excluded; filesystem mount timeout 5 s) through `prometheus.scrape` (every
@@ -167,8 +225,19 @@ pipelines in the same Alloy. The four write components come first in the file.
   spike limit 4%, checked every 1 s), then `otelcol.processor.attributes` (spans
   only), then `otelcol.processor.batch` (2 s or 1024 items). Traces go to Tempo
   through `otelcol.exporter.otlphttp` with a 10 s request timeout, a queue of 32
-  batches and retries given up after 60 s. OTLP logs are not exported, because apps log to stdout,
-  which the docker pipeline already collects.
+  batches and retries given up after 60 s.
+- **App logs (OTLP)**: from the same receiver, `memory_limiter` and `batch`,
+  `otelcol.exporter.loki` turns each record into a JSON line with `body`,
+  `traceid`, `spanid`, `severity`, `attributes` (`code.*`, `exception.*`, ...),
+  `resources` and `instrumentation_scope` (the logger name). Labels: `job`
+  (`service.name`) and `level` from the exporter; `service_name`, `environment`
+  and `env` from the resource (`loki.process "loghub_otlp"`); then `instance` (this
+  host) and the static labels as for all logs. The exporter's `exporter` and
+  per-process `instance` labels are dropped. Logger names, `code.*` and the
+  trace IDs stay in the line, not labels. This works with any Loki version.
+  To link logs and traces in Grafana, add a derived field on the Loki data
+  source with the regex `"traceid":"(\w+)"` pointing at Tempo, and in Tempo's
+  "Trace to logs" use the `service_name` label.
 - **CPU profiles**: `pyroscope.ebpf` profiles every process on the host
   (`discovery.process`), joined with the container targets so a container's
   processes keep its `service_name`, `environment` and `container` labels. All
@@ -345,7 +414,8 @@ and keyring files stay in place if the package install fails.
 
 `loghub install --dry-run` prints the plan without changing anything: the OTLP
 listen address (and the interface it came from), whether a tenant is set (the
-value is masked as `*`), the labels, the extra log files, whether Alloy would be
+value is masked as `*`), the labels, the extra log files (EB preset files marked
+`[EB preset]`), whether Alloy would be
 installed, the target paths and whether each would be created, updated or
 removed, the new `CONFIG_FILE`, what `--take-over` would move, and any conflicts
 (conflicts still return an error). It runs only `systemctl list-unit-files` (when `alloy` is not on PATH)
@@ -361,10 +431,12 @@ directory, else its parent. Without an env file it returns
 
 ## What has been verified
 
-- The rendered template, without options (`testdata/loghub.alloy.golden`, 21
-  components) and with every option (`testdata/loghub-options.alloy.golden`, 23
-  components), was checked with the official `grafana/alloy:v1.22.1` and
-  `v1.12.2` images (1.12.2 is what the EB hosts pin today):
+- The rendered template, without options (`testdata/loghub.alloy.golden`, 23
+  components), with every option (`testdata/loghub-options.alloy.golden`, 25
+  components) and for an EB host with no `[[host.log_files]]`
+  (`testdata/loghub-eb.alloy.golden`, 25 components), was checked with the
+  official `grafana/alloy:v1.22.1` and `v1.12.2` images (1.12.2 is what the EB
+  hosts pin today):
   - `alloy fmt` exits 0 and its output equals the file byte for byte.
   - `alloy run` for about 15 s evaluates every `loghub` component with no
     evaluation errors. In the container, only runtime errors appear: no docker
@@ -379,6 +451,17 @@ directory, else its parent. Without an env file it returns
     an existing value and fills a missing one, with `$` kept literally.
   - A negative control (a misspelled attribute) is rejected by `alloy run` and
     accepted by `alloy fmt`, which is why fmt is only a syntax gate.
+- End to end on both versions, with the EB config, a local `grafana/loki:3.5.0`
+  (no auth) and the Docker socket: OTLP log records from `loghub run python`
+  reach Loki with `service_name`, `env`, `environment`, `level`, `job`, the static
+  labels and `instance`, and `traceid`/`spanid` in the line. A `loghub.logs=otlp`
+  container sends only its stderr (a startup traceback arrived); each logged line
+  arrives once; an unlabelled container keeps stdout and stderr. An EB preset
+  file created after Alloy started was tailed without a reinstall, and the four
+  missing preset paths logged nothing for the whole run.
+- The relabel `drop` on a `loki.source.docker` line removes its labels but still
+  forwards the line (both versions), which is why stdout lines are marked and
+  dropped in `loki.process` instead.
 - The install, conflict, rollback and dry-run logic is covered by unit tests,
   using a fake runner and a temp-dir root.
 
@@ -387,10 +470,10 @@ Not yet verified:
 - Real package install from the Grafana repositories.
 - Real systemd activation with the drop-in.
 - eBPF profiling on a real kernel.
-- Docker log collection.
-- Delivery to real Loki, Prometheus, Tempo and Pyroscope endpoints, and that
+- Docker log collection on a real EC2/EB host (verified only on Docker Desktop).
+- Delivery to the real Loki, Prometheus, Tempo and Pyroscope endpoints, and that
   they accept the tenant header.
-- The labels as they arrive in Loki, Prometheus, Tempo and Pyroscope.
+- The labels as they arrive in the real Loki, Prometheus, Tempo and Pyroscope.
 - Whole-host process discovery: in an unprivileged container it sees only its
   own process (`/proc/<pid>/exe` is not readable); on a host Alloy runs as root.
 - Reading Elastic Beanstalk properties with `get-config environment` on a real

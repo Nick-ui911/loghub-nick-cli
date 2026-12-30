@@ -75,8 +75,8 @@ Deliberately not approved:
 
 - `click`, `asyncclick`: they skip only `flask run` and `uvicorn`, so `celery worker` would
   become one span with every task inside it.
-- `structlog`, `exceptions`: they emit OpenTelemetry log records, and LogHub turns OTLP logs off
-  (logs reach Loki from container output).
+- `structlog`, `exceptions`: they emit their own OpenTelemetry log records, which would repeat
+  the records LogHub already exports from the `logging` module.
 - `asyncio`: traces nothing unless `OTEL_PYTHON_ASYNCIO_*` variables list coroutines.
 - `system-metrics`: repeats the host metrics Alloy already collects, once per worker process.
 - `openai-v2`, `vertexai`: released on their own version line, not 0.67b1.
@@ -184,7 +184,8 @@ an `http://` or `https://` URL with a host. The Docker labels `loghub.service` a
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` | always (overrides) |
 | `OTEL_TRACES_EXPORTER` | `otlp` | only if unset |
 | `OTEL_METRICS_EXPORTER` | `otlp` | only if unset |
-| `OTEL_LOGS_EXPORTER` | `none` | always (overrides) |
+| `OTEL_LOGS_EXPORTER` | `otlp`, or `none` with `LOGHUB_LOGS=false` | always (overrides) |
+| `OTEL_PYTHON_LOG_AUTO_INSTRUMENTATION` | `false` | always (overrides) |
 
 - **Resource attributes:** LogHub keeps your other `OTEL_RESOURCE_ATTRIBUTES` entries. If a
   `deployment.environment`, `deployment.environment.name` or `service.name` entry
@@ -192,8 +193,9 @@ an `http://` or `https://` URL with a host. The Docker labels `loghub.service` a
   dropped, because `OTEL_SERVICE_NAME` sets it. The environment value is percent-encoded.
 - **Other overrides:** when LogHub replaces a different value you set, it also prints a
   warning.
-- **Logs:** OpenTelemetry logs export is off on purpose. App logs go stdout → Docker →
-  Alloy → Loki.
+- **Logs:** the app's log records go over OTLP; see [App logs](#app-logs).
+  `OTEL_PYTHON_LOG_AUTO_INSTRUMENTATION=false` stops the logging instrumentor from adding
+  its own root-logger handler, which would send root records a second time.
 - **Unchanged variables:** signal-specific settings such as
   `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` are passed through as-is. If you set one, it takes
   precedence in the SDK. So do `OTEL_CONFIG_FILE` (a declarative config file, which replaces
@@ -202,6 +204,46 @@ an `http://` or `https://` URL with a host. The Docker labels `loghub.service` a
   `OTEL_CONFIG_FILE`, `OTEL_EXPORTER_OTLP_{TRACES,METRICS}_ENDPOINT`,
   `OTEL_EXPORTER_OTLP_{TRACES,METRICS}_PROTOCOL` and `OTEL_SDK_DISABLED=true`. A WARN does not
   change doctor's exit code; only a FAIL does.
+
+### App logs
+
+`loghub-instrumentation` exports every record the app logs through Python's `logging`
+module, like New Relic's logs in context. There is nothing to change in the service's code
+or logging config.
+
+- **Every logger.** It wraps `logging.Logger.callHandlers`, which each logger runs once per
+  record after its level check. So it also gets loggers with `propagate: false` (uvicorn,
+  uvicorn.error, uvicorn.access, or the service's own in a dictConfig), whatever their
+  handlers. A record below its logger's level is not exported.
+- **The app's output is unchanged.** The app's handlers, formatters and levels are not
+  touched, and its stdout and files get exactly the same lines as before.
+- **Each record carries** the message (`body`, with its `%` arguments applied), severity,
+  timestamp, the logger name (as the instrumentation scope), `code.file.path`,
+  `code.function.name` and `code.line.number`, `exception.type` / `exception.message` /
+  `exception.stacktrace` when there is an exception, `extra=` fields as attributes, and the
+  `trace_id` / `span_id` of the span it was logged in. The resource is the same as for
+  traces: `service.name`, `deployment.environment`, `service.instance.id`.
+- **Never blocks or recurses.** The SDK's batch processor exports from a background thread.
+  Its queue holds 2048 records and drops new ones when full (the SDK logs `Queue full,
+  dropping Log`). Records from `opentelemetry.*` and `loghub.*` loggers are not exported.
+  Anything logged while a record is being exported (such as the SDK's "Invalid type for
+  attribute" for an `extra=` object, whose `str()` is exported instead) reaches no handler.
+  An error inside the export is reported once as a `LogHub:` warning; the app's handlers
+  still run.
+- **Pre-fork servers.** Each gunicorn worker exports its own records with its own
+  `service.instance.id`; the SDK empties the inherited queue in the child.
+- **Off switch:** `LOGHUB_LOGS=false` (or `logs = false` in `loghub.toml`). `loghub doctor
+  python` shows whether log export is on.
+- **Cost.** Exporting runs in the app process. In a load test that wrote 61 records per
+  request, throughput went from 429 to 147 requests/s against traces alone.
+  Most apps log far less per request.
+- **Last second before a stop.** Records logged in the last second before a SIGTERM may
+  be lost when the server re-raises the signal after its own shutdown (uvicorn does): the
+  SDK's flush at exit does not run then. Spans have the same limit.
+
+On the host, Alloy turns these records into Loki lines and stops reading the container's
+stdout when the container has the label `loghub.logs=otlp`, so each line arrives once.
+See [alloy.md](alloy.md#container-logs-and-otlp-logs).
 
 ### OTLP endpoint
 

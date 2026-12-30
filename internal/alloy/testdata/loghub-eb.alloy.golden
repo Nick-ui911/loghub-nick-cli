@@ -1,0 +1,449 @@
+// Managed by loghub. Do not edit: `sudo loghub install` overwrites this file.
+// Every component label starts with "loghub" so it cannot collide with other
+// pipelines Alloy loads from the same directory.
+
+// ---- Write destinations ----------------------------------------------------
+// Each one sends the tenant as X-Scope-OrgID.
+
+loki.write "loghub" {
+	endpoint {
+		url               = "https://loki.staging.test/loki/api/v1/push"
+		tenant_id         = "15"
+		retry_on_http_429 = true
+	}
+}
+
+prometheus.remote_write "loghub" {
+	endpoint {
+		url     = "https://prometheus.staging.test/api/v1/write"
+		headers = {"X-Scope-OrgID" = "15"}
+	}
+}
+
+// A bounded queue and capped retries, so a Tempo outage cannot grow memory.
+otelcol.exporter.otlphttp "loghub" {
+	client {
+		endpoint = "https://tempo.staging.test:4318"
+		headers  = {"X-Scope-OrgID" = "15"}
+		timeout  = "10s"
+	}
+
+	sending_queue {
+		queue_size = 32
+	}
+
+	retry_on_failure {
+		max_elapsed_time = "60s"
+	}
+}
+
+pyroscope.write "loghub" {
+	endpoint {
+		url     = "https://pyroscope.staging.test"
+		headers = {"X-Scope-OrgID" = "15"}
+	}
+}
+
+// ---- Docker containers (logs and CPU profiles) -------------------------------
+
+discovery.docker "loghub" {
+	host = "unix:///var/run/docker.sock"
+}
+
+// Container labels loghub.service / loghub.environment become service_name /
+// environment; the container name (without its leading "/") becomes container.
+discovery.relabel "loghub_containers" {
+	targets = discovery.docker.loghub.targets
+
+	rule {
+		source_labels = ["__meta_docker_container_label_loghub_service"]
+		target_label  = "service_name"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_label_loghub_environment"]
+		target_label  = "environment"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_name"]
+		regex         = "/(.*)"
+		target_label  = "container"
+	}
+
+	// pyroscope.ebpf matches processes to targets by container id.
+	rule {
+		source_labels = ["__meta_docker_container_id"]
+		target_label  = "__container_id__"
+	}
+
+	// Marks stdout lines of containers labelled loghub.logs=otlp for loki.process
+	// to drop (a relabel drop would only strip their labels). Their stderr is kept.
+	rule {
+		source_labels = ["__meta_docker_container_label_loghub_logs", "__meta_docker_container_log_stream"]
+		regex         = "otlp;stdout"
+		target_label  = "loghub_drop"
+		replacement   = "otlp-stdout"
+	}
+}
+
+// ---- Logs: container stdout/stderr, log files and app OTLP logs -> Loki ----------------------
+
+loki.source.docker "loghub" {
+	host          = "unix:///var/run/docker.sock"
+	targets       = discovery.docker.loghub.targets
+	relabel_rules = discovery.relabel.loghub_containers.rules
+	forward_to    = [loki.process.loghub.receiver]
+}
+
+local.file_match "loghub_files" {
+	path_targets = [
+		{"__path__" = "/var/log/nginx/access.log", "job" = "nginx", "log_type" = "access", "namespace" = "/log/nginx"},
+		{"__path__" = "/var/log/nginx/error.log", "job" = "nginx", "log_type" = "error", "namespace" = "/log/nginx"},
+		{"__path__" = "/var/log/web.stdout.log", "job" = "celery", "log_type" = "elastic-beanstalk-logs", "namespace" = "/var/log/web"},
+		{"__path__" = "/var/log/eb-engine.log", "job" = "eb-engine", "log_type" = "elastic-beanstalk-logs", "namespace" = "/var/log"},
+		{"__path__" = "/var/log/messages", "job" = "messages", "log_type" = "elastic-beanstalk-logs", "namespace" = "/var/log"},
+	]
+}
+
+// tail_from_end: on first sight a file is read from its end, so taking over an
+// existing setup does not send old lines again.
+loki.source.file "loghub_files" {
+	targets       = local.file_match.loghub_files.targets
+	forward_to    = [loki.process.loghub.receiver]
+	tail_from_end = true
+}
+
+// An app in a container labelled loghub.logs=otlp sends its log records over
+// OTLP, so its stdout is not read twice; stderr still brings crash output the
+// logging module never sees. Then strips ANSI colour codes from every line.
+loki.process "loghub" {
+	forward_to = [loki.relabel.loghub.receiver]
+
+	stage.match {
+		selector            = "{loghub_drop=\"otlp-stdout\"}"
+		action              = "drop"
+		drop_counter_reason = "loghub_logs_otlp"
+	}
+
+	stage.decolorize { }
+}
+
+// App log records from the OTLP receiver. Each line is JSON with body, traceid,
+// spanid, severity, attributes, resources and instrumentation_scope (the logger).
+otelcol.exporter.loki "loghub" {
+	forward_to = [loki.process.loghub_otlp.receiver]
+}
+
+// The exporter labels job (service.name) and level; service_name, environment
+// and env come from the resource. exporter and instance (one per process) are
+// dropped, so instance becomes this host below.
+loki.process "loghub_otlp" {
+	forward_to = [loki.relabel.loghub.receiver]
+
+	stage.json {
+		expressions = {
+			service_name = "resources.\"service.name\"",
+			environment  = "resources.\"deployment.environment\"",
+		}
+	}
+
+	stage.labels {
+		values = {
+			service_name = "",
+			environment  = "",
+			env          = "environment",
+		}
+	}
+
+	stage.label_drop {
+		values = ["exporter", "instance"]
+	}
+}
+
+// instance (this host) and the static labels, only where a stream lacks them.
+loki.relabel "loghub" {
+	forward_to = [loki.write.loghub.receiver]
+
+	rule {
+		source_labels = ["instance"]
+		regex         = "^$"
+		target_label  = "instance"
+		replacement   = constants.hostname
+	}
+
+	rule {
+		source_labels = ["company"]
+		regex         = "^$"
+		target_label  = "company"
+		replacement   = "Walkover"
+	}
+
+	rule {
+		source_labels = ["env"]
+		regex         = "^$"
+		target_label  = "env"
+		replacement   = "test"
+	}
+
+	rule {
+		source_labels = ["product"]
+		regex         = "^$"
+		target_label  = "product"
+		replacement   = "MSG91"
+	}
+
+	rule {
+		source_labels = ["service_name"]
+		regex         = "^$"
+		target_label  = "service_name"
+		replacement   = "aws-inventory"
+	}
+
+	rule {
+		source_labels = ["service_type"]
+		regex         = "^$"
+		target_label  = "service_type"
+		replacement   = "test"
+	}
+}
+
+// ---- Metrics: host metrics and app OTLP metrics -> Prometheus ---------------
+
+// Container network devices (veth*, cali*, docker ids) would add series per container.
+prometheus.exporter.unix "loghub" {
+	include_exporter_metrics = true
+
+	filesystem {
+		mount_timeout = "5s"
+	}
+
+	netclass {
+		ignored_devices = "^(veth.*|cali.*|[a-f0-9]{15})$"
+	}
+
+	netdev {
+		device_exclude = "^(veth.*|cali.*|[a-f0-9]{15})$"
+	}
+}
+
+prometheus.scrape "loghub_host" {
+	targets         = prometheus.exporter.unix.loghub.targets
+	forward_to      = [prometheus.relabel.loghub.receiver]
+	scrape_interval = "15s"
+}
+
+otelcol.exporter.prometheus "loghub" {
+	forward_to = [prometheus.relabel.loghub_app.receiver]
+}
+
+// App metrics arrive with instance = service.instance.id. Keep it as
+// service_instance_id (one series per process), then make instance this host.
+prometheus.relabel "loghub_app" {
+	forward_to = [prometheus.relabel.loghub.receiver]
+
+	rule {
+		source_labels = ["instance"]
+		regex         = "(.+)"
+		target_label  = "service_instance_id"
+	}
+
+	rule {
+		target_label = "instance"
+		replacement  = constants.hostname
+	}
+}
+
+// instance (this host) and the static labels, only where a series lacks them.
+prometheus.relabel "loghub" {
+	forward_to = [prometheus.remote_write.loghub.receiver]
+
+	rule {
+		source_labels = ["instance"]
+		regex         = "^$"
+		target_label  = "instance"
+		replacement   = constants.hostname
+	}
+
+	rule {
+		source_labels = ["company"]
+		regex         = "^$"
+		target_label  = "company"
+		replacement   = "Walkover"
+	}
+
+	rule {
+		source_labels = ["env"]
+		regex         = "^$"
+		target_label  = "env"
+		replacement   = "test"
+	}
+
+	rule {
+		source_labels = ["product"]
+		regex         = "^$"
+		target_label  = "product"
+		replacement   = "MSG91"
+	}
+
+	rule {
+		source_labels = ["service_name"]
+		regex         = "^$"
+		target_label  = "service_name"
+		replacement   = "aws-inventory"
+	}
+
+	rule {
+		source_labels = ["service_type"]
+		regex         = "^$"
+		target_label  = "service_type"
+		replacement   = "test"
+	}
+}
+
+// ---- App OTLP: traces -> Tempo, metrics -> Prometheus, logs -> Loki ---------
+
+otelcol.receiver.otlp "loghub" {
+	grpc {
+		endpoint = "172.17.0.1:4317"
+	}
+
+	http {
+		endpoint              = "172.17.0.1:4318"
+		max_request_body_size = "4MiB"
+	}
+
+	output {
+		metrics = [otelcol.processor.memory_limiter.loghub.input]
+		logs    = [otelcol.processor.memory_limiter.loghub.input]
+		traces  = [otelcol.processor.memory_limiter.loghub.input]
+	}
+}
+
+// Refuses data before Alloy uses more than 20% of host memory (spikes: 4%).
+otelcol.processor.memory_limiter "loghub" {
+	check_interval         = "1s"
+	limit_percentage       = 20
+	spike_limit_percentage = 4
+
+	output {
+		metrics = [otelcol.processor.batch.loghub.input]
+		logs    = [otelcol.processor.batch.loghub.input]
+		traces  = [otelcol.processor.attributes.loghub.input]
+	}
+}
+
+// Span attributes: instance (this host) and the static labels. "insert" never
+// overwrites an attribute the span already has.
+otelcol.processor.attributes "loghub" {
+	action {
+		key    = "instance"
+		value  = constants.hostname
+		action = "insert"
+	}
+
+	action {
+		key    = "company"
+		value  = "Walkover"
+		action = "insert"
+	}
+
+	action {
+		key    = "env"
+		value  = "test"
+		action = "insert"
+	}
+
+	action {
+		key    = "product"
+		value  = "MSG91"
+		action = "insert"
+	}
+
+	action {
+		key    = "service_name"
+		value  = "aws-inventory"
+		action = "insert"
+	}
+
+	action {
+		key    = "service_type"
+		value  = "test"
+		action = "insert"
+	}
+
+	output {
+		traces = [otelcol.processor.batch.loghub.input]
+	}
+}
+
+otelcol.processor.batch "loghub" {
+	timeout         = "2s"
+	send_batch_size = 1024
+
+	output {
+		metrics = [otelcol.exporter.prometheus.loghub.input]
+		logs    = [otelcol.exporter.loki.loghub.input]
+		traces  = [otelcol.exporter.otlphttp.loghub.input]
+	}
+}
+
+// ---- CPU profiles: eBPF -> Pyroscope, every process on the host (needs root) --
+
+// Joined with the container targets, so a container's processes keep its
+// service_name, environment and container labels.
+discovery.process "loghub" {
+	join = discovery.relabel.loghub_containers.output
+}
+
+// instance (this host) and the static labels, only where a process lacks them.
+discovery.relabel "loghub_profiles" {
+	targets = discovery.process.loghub.targets
+
+	rule {
+		source_labels = ["instance"]
+		regex         = "^$"
+		target_label  = "instance"
+		replacement   = constants.hostname
+	}
+
+	rule {
+		source_labels = ["company"]
+		regex         = "^$"
+		target_label  = "company"
+		replacement   = "Walkover"
+	}
+
+	rule {
+		source_labels = ["env"]
+		regex         = "^$"
+		target_label  = "env"
+		replacement   = "test"
+	}
+
+	rule {
+		source_labels = ["product"]
+		regex         = "^$"
+		target_label  = "product"
+		replacement   = "MSG91"
+	}
+
+	rule {
+		source_labels = ["service_name"]
+		regex         = "^$"
+		target_label  = "service_name"
+		replacement   = "aws-inventory"
+	}
+
+	rule {
+		source_labels = ["service_type"]
+		regex         = "^$"
+		target_label  = "service_type"
+		replacement   = "test"
+	}
+}
+
+pyroscope.ebpf "loghub" {
+	targets    = discovery.relabel.loghub_profiles.output
+	forward_to = [pyroscope.write.loghub.receiver]
+}

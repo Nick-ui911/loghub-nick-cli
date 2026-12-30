@@ -38,6 +38,7 @@ type Deps struct {
 	Exec              func(argv0 string, argv, envv []string) error
 
 	hostConfigErr error // unknown [host] keys in loghub.toml; only `install` fails on it
+	onEB          bool  // this is an Elastic Beanstalk host
 }
 
 // Execute runs the CLI and returns the process exit code.
@@ -66,12 +67,13 @@ type usageError struct{ error }
 func Run(version string, args []string, d Deps) int {
 	// Flag defaults and commands read d.Environ, so the settings go in first:
 	// variables, then Elastic Beanstalk properties, then loghub.toml.
-	env, hostErr, err := withConfig(withEBProperties(context.Background(), d.Runner, d.Environ, d.Stderr))
+	env, onEB := withEBProperties(context.Background(), d.Runner, d.Environ, d.Stderr)
+	env, hostErr, err := withConfig(env)
 	if err != nil {
 		fmt.Fprintln(d.Stderr, "Error:", err)
 		return 1
 	}
-	d.Environ, d.hostConfigErr = env, hostErr
+	d.Environ, d.hostConfigErr, d.onEB = env, hostErr, onEB
 	// Cobra's own errors (unknown command, bad flag, wrong args) all happen
 	// before PersistentPreRun, so anything failing earlier is a usage error.
 	started := false
@@ -102,7 +104,7 @@ func NewRootCmd(version string, d Deps) *cobra.Command {
 		Short: "Onboard EC2 hosts and Python containers onto LogHub telemetry",
 		Long: `Onboard EC2 hosts and Python containers onto LogHub telemetry.
 
-On the host, Grafana Alloy ships container logs to Loki, host and app metrics
+On the host, Grafana Alloy ships container and app logs to Loki, host and app metrics
 to Prometheus (remote-write), app traces from its OTLP receiver (4317 gRPC /
 4318 HTTP) to Tempo, and eBPF profiles to Pyroscope. In the app container,
 'loghub run python' launches the app with OpenTelemetry, exporting OTLP
@@ -152,12 +154,17 @@ func installCmd(d Deps) *cobra.Command {
 					pipe.Labels = append(pipe.Labels, l[0]+"="+v)
 				}
 			}
-			if v := doctor.Getenv(d.Environ, "LOGHUB_TAKE_OVER"); v != "" && !cmd.Flags().Changed("take-over") {
-				b, err := strconv.ParseBool(v)
-				if err != nil {
-					return usageError{fmt.Errorf("LOGHUB_TAKE_OVER=%q is not true or false", v)}
+			for _, b := range []struct {
+				flag, env string
+				p         *bool
+			}{{"take-over", "LOGHUB_TAKE_OVER", &takeOver}, {"eb-logs", "LOGHUB_EB_LOGS", &pipe.EBLogs}} {
+				if v := doctor.Getenv(d.Environ, b.env); v != "" && !cmd.Flags().Changed(b.flag) {
+					on, err := strconv.ParseBool(v)
+					if err != nil {
+						return usageError{fmt.Errorf("%s=%q is not true or false", b.env, v)}
+					}
+					*b.p = on
 				}
-				takeOver = b
 			}
 			// alloy.Install reports progress and its outcome to Out.
 			_, err := d.InstallAlloy(cmd.Context(), alloy.Options{
@@ -193,6 +200,8 @@ func installCmd(d Deps) *cobra.Command {
 		"extra log file to tail: path=/abs/file.log,job=name[,label=value...]; repeatable (env LOGHUB_LOG_FILES, ;-separated)")
 	f.BoolVar(&takeOver, "take-over", false,
 		"move existing Alloy configs that conflict with LogHub to <file>.loghub-disabled instead of stopping (env LOGHUB_TAKE_OVER)")
+	f.BoolVar(&pipe.EBLogs, "eb-logs", d.onEB,
+		"tail the Elastic Beanstalk log files (nginx, web.stdout.log, eb-engine.log, messages); on by default on Elastic Beanstalk hosts (env LOGHUB_EB_LOGS)")
 	f.BoolVar(&dryRun, "dry-run", false, "render and validate the config, change nothing")
 	f.StringVar(&root, "root", "/", "filesystem prefix (tests)")
 	_ = f.MarkHidden("root")

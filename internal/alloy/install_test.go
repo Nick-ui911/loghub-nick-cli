@@ -689,6 +689,7 @@ func TestDryRunShowsOptions(t *testing.T) {
 	_, err := h.installWith(func(o *Options) {
 		o.Pipeline = testPipe
 		o.Pipeline.Listen = "docker0"
+		o.Pipeline.EBLogs = true
 		o.InterfaceIP = func(string) (string, error) { return "172.17.0.1", nil }
 		o.TakeOver, o.DryRun = true, true
 	})
@@ -703,6 +704,8 @@ func TestDryRunShowsOptions(t *testing.T) {
 		"Labels added where missing: instance=<host name>, company=Walkover, env=test, product=MSG91, service_type=api",
 		"Extra log file: /var/app/current/aws_inventory/logs/app.log (job=aws-inventory, log_type=app, namespace=/log/aws-inventory)",
 		"Extra log file: /var/log/app/*.err (job=aws-inventory, log_type=error)",
+		"Extra log file: /var/log/nginx/access.log (job=nginx, log_type=access, namespace=/log/nginx) [EB preset]",
+		"Extra log file: /var/log/messages (job=messages, log_type=elastic-beanstalk-logs, namespace=/var/log) [EB preset]",
 		"/etc/alloy/config.alloy: would remove (take-over; its copy is /etc/alloy/config.alloy.loghub-disabled)",
 		"/etc/systemd/system/alloy.service.d/loghub.conf: would create",
 		"Take over: /etc/alloy/config.alloy moves to",
